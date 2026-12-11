@@ -80,7 +80,6 @@ void loop() {
         jsonPayload += "\"flow_velocity_ms\":" + String(velocityMs, 2) + ",";
         jsonPayload += "\"torque_nm\":0.00,";
         jsonPayload += "\"shaft_rpm\":0.0,";
-        jsonPayload += "\"mechanical_power_w\":0.00";
         jsonPayload += "}";
 
         // --- STREAM 1: WIRELESS NETWORK PACKET ---
