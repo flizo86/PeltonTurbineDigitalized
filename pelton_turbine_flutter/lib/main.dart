@@ -1,121 +1,200 @@
-import 'package:material_ui/material_ui.dart';
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/material.dart';
 
 void main() {
-  runApp(const MyApp());
+  runApp(const PeltonDashboardApp());
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+class PeltonDashboardApp extends StatelessWidget {
+  const PeltonDashboardApp({super.key});
 
-  // This widget is the root of your application.
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Flutter Demo',
-      theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
+      title: 'Pelton Turbine Rig Dashboard',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData.dark().copyWith(
+        scaffoldBackgroundColor: const Color(0xFF121212),
+        cardTheme: const CardThemeData(
+          color: Color(0xFF1E1E1E),
+        ),
       ),
-      home: const MyHomePage(title: 'Flutter Demo Home Page'),
+      home: const DashboardScreen(),
     );
   }
 }
 
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
-
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
-
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
-
-  final String title;
+class DashboardScreen extends StatefulWidget {
+  const DashboardScreen({super.key});
 
   @override
-  State<MyHomePage> createState() => _MyHomePageState();
+  State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
+class _DashboardScreenState extends State<DashboardScreen> {
+  bool _isConnected = false;
+  RawDatagramSocket? _udpSocket;
 
-  void _incrementCounter() {
+  // Live fields matching the ESP32 data packet profile
+  double _rpm = 0.0;
+  double _flowRate = 0.0;
+  double _velocity = 0.0;
+  double _torque = 0.0;
+
+  final int _port = 5001; 
+
+  void _toggleConnection() async {
+    if (!_isConnected) {
+      try {
+        // Open UDP broadcast gateway listener
+        _udpSocket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, _port);
+        _udpSocket?.listen((RawSocketEvent event) {
+          if (event == RawSocketEvent.read) {
+            final datagram = _udpSocket?.receive();
+            if (datagram != null) {
+              final rawMessage = utf8.decode(datagram.data);
+              _parseSensorJson(rawMessage);
+            }
+          }
+        });
+
+        setState(() {
+          _isConnected = true;
+        });
+      } catch (e) {
+        _disconnect();
+      }
+    } else {
+      _disconnect();
+    }
+  }
+
+  void _parseSensorJson(String rawData) {
+    try {
+      String cleanedJson = rawData.trim();
+      if (cleanedJson.endsWith(',}')) {
+        cleanedJson = cleanedJson.substring(0, cleanedJson.length - 2) + '}';
+      }
+
+      final Map<String, dynamic> data = jsonDecode(cleanedJson);
+      
+      setState(() {
+        _flowRate = (data['flow_rate_lmin'] as num?)?.toDouble() ?? 0.0;
+        _velocity = (data['flow_velocity_ms'] as num?)?.toDouble() ?? 0.0;
+        _torque = (data['torque_nm'] as num?)?.toDouble() ?? 0.0;
+        _rpm = (data['shaft_rpm'] as num?)?.toDouble() ?? 0.0;
+      });
+    } catch (e) {
+      // Safely ignore fragments
+    }
+  }
+
+  void _disconnect() {
     setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
+      _isConnected = false;
+      _udpSocket?.close();
+      _rpm = 0.0;
+      _flowRate = 0.0;
+      _velocity = 0.0;
+      _torque = 0.0;
     });
   }
 
   @override
+  void dispose() {
+    _udpSocket?.close();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
     return Scaffold(
       appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
+        title: const Text('Pelton Turbine Digitalization Dashboard'),
+        backgroundColor: const Color(0xFF1A1A1A),
+        actions: [
+          IconButton(
+            icon: Icon(Icons.refresh, color: _isConnected ? Colors.greenAccent : Colors.grey),
+            onPressed: _isConnected ? null : _toggleConnection, 
+          ),
+        ],
       ),
-      body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
+      body: Padding(
+        padding: const EdgeInsets.all(16.0),
         child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('You have pushed the button this many times:'),
-            Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
+            Card(
+              child: ListTile(
+                leading: Icon(
+                  Icons.circle, 
+                  color: _isConnected ? Colors.greenAccent : Colors.redAccent
+                ),
+                title: const Text('ESP32 UDP Stream Status'),
+                subtitle: Text(_isConnected 
+                  ? 'Listening - Bound to UDP Port $_port' 
+                  : 'Disconnected - Connect to \"PeltonTurbineESP32\" Wi-Fi first'),
+                trailing: ElevatedButton(
+                  onPressed: _toggleConnection,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _isConnected ? Colors.redAccent.withOpacity(0.2) : null,
+                  ),
+                  child: Text(_isConnected ? 'Disconnect' : 'Connect'),
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            const Text(
+              'Real-Time Telemetry Readouts',
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 12),
+            Expanded(
+              child: GridView.count(
+                crossAxisCount: 4,
+                crossAxisSpacing: 16,
+                mainAxisSpacing: 16,
+                childAspectRatio: 1.1,
+                children: [
+                  _buildTelemetryCard('Water Flow Rate', _flowRate.toStringAsFixed(2), 'L/min', Icons.water_drop),
+                  _buildTelemetryCard('Flow Velocity', _velocity.toStringAsFixed(2), 'm/s', Icons.speed),
+                  _buildTelemetryCard('Shaft Speed', _rpm.toStringAsFixed(1), 'RPM', Icons.autorenew),
+                  _buildTelemetryCard('Torque Output', _torque.toStringAsFixed(2), 'Nm', Icons.bolt),
+                ],
+              ),
             ),
           ],
         ),
       ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
+    );
+  }
+
+  Widget _buildTelemetryCard(String title, String value, String unit, IconData icon) {
+    return Card(
+      elevation: 4,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 40, color: Colors.blueAccent),
+            const SizedBox(height: 12),
+            Text(title, style: const TextStyle(fontSize: 16, color: Colors.grey)),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.baseline,
+              textBaseline: TextBaseline.alphabetic,
+              children: [
+                Text(value, style: const TextStyle(fontSize: 32, fontWeight: FontWeight.bold)),
+                const SizedBox(width: 4),
+                Text(unit, style: const TextStyle(fontSize: 16, color: Colors.grey)),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }

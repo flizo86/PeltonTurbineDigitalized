@@ -8,7 +8,7 @@ const int FLOW_SENSOR_PIN = 33;
 // FS400A G1" Flowmeter Calibration Variables
 volatile unsigned long pulseCount = 0;
 unsigned long lastMillis = 0;
-const unsigned long interval = 2000;   // Process & transmit every 500 milliseconds
+const unsigned long interval = 1000;   // Process & transmit every 500 milliseconds
 const float BORE_AREA = 3.1416e-4;     // Internal fluid cross-sectional area (m²)
 
 // Wireless Network Settings (Standalone Hotspot Configuration)
