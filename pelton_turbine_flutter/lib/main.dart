@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data'; // <--- ADD THIS SYSTEM IMPORT
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 
@@ -127,7 +128,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       csvBuffer.writeln('${row['timestamp']},${row['flow_rate']},${row['velocity']},${row['torque']},${row['rpm']}');
     }
 
-    final bytes = utf8.encode(csvBuffer.toString());
+    final bytes = Uint8List.fromList(utf8.encode(csvBuffer.toString()));
 
     await _executeSaveAs('pelton_run_${DateTime.now().millisecondsSinceEpoch}.csv', ['csv'], bytes);
   }
@@ -158,12 +159,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
     odsBuffer.writeln('</table:table></office:spreadsheet></office:body></office:document-content>');
     
-    final bytes = utf8.encode(odsBuffer.toString());
-
+    final bytes = Uint8List.fromList(utf8.encode(odsBuffer.toString()));
+    
     await _executeSaveAs('pelton_run_${DateTime.now().millisecondsSinceEpoch}.ods', ['ods'], bytes);
   }
 
-  Future<void> _executeSaveAs(String defaultName, List<String> extensions, List<int> bytes) async {
+  // Change your method signature line to look exactly like this:
+  Future<void> _executeSaveAs(String defaultName, List<String> extensions, Uint8List bytes) async {
     try {
       final resultUri = await FilePicker.saveFile(
         dialogTitle: 'Export Telemetry Log Spreadsheet',
