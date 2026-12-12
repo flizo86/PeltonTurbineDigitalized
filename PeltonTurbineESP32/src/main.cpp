@@ -76,7 +76,7 @@ void loop() {
 
         // Package the live fields into a flat JSON data structure
         String jsonPayload = "{";
-        jsonPayload += "\"flow_rate_lmin\":" + String(flowRateLmin, 2) + "\n";
+        jsonPayload += "\"flow_rate_lmin\":" + String(flowRateLmin, 2) + ",";
         jsonPayload += "\"flow_velocity_ms\":" + String(velocityMs, 2) + ",";
         jsonPayload += "\"torque_nm\":0.00,";
         jsonPayload += "\"shaft_rpm\":0.0,";
