@@ -12,8 +12,8 @@ const unsigned long interval = 1000;   // Process & transmit every 500 milliseco
 const float BORE_AREA = 3.1416e-4;     // Internal fluid cross-sectional area (m²)
 
 // Wireless Network Settings (Standalone Hotspot Configuration)
-const char* ssid = "PeltonTurbineESP32";
-const char* password = "fizzyl8k";
+const char* ssid = "Group09";
+const char* password = "group9pelton";
 WiFiUDP udp;
 const char* udpAddress = "192.168.4.255"; // Broadcast to all connected devices
 const int udpPort = 5001;
