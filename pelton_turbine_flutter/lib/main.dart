@@ -5,7 +5,6 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:archive/archive.dart';
-import 'package:excel/excel.dart';
 
 void main() {
   runApp(const PeltonDashboardApp());
@@ -176,33 +175,84 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Uint8List _buildXlsx() {
-    final book = Excel.createExcel();
-    const sheetName = 'Telemetry Log';
-    book.rename('Sheet1', sheetName);
-    final sheet = book[sheetName];
+    // Hand-built .xlsx (a zip of XML files), so no extra package is needed.
+    const cols = ['A', 'B', 'C', 'D', 'E', 'F'];
+    String sCell(String ref, String v, [int style = 0]) =>
+        '<c r="$ref" t="inlineStr" s="$style"><is><t>${_xmlEscape(v)}</t></is></c>';
+    String nCell(String ref, num v) => '<c r="$ref"><v>$v</v></c>';
 
-    final headerStyle = CellStyle(bold: true);
+    final rows = StringBuffer('<row r="1">');
     for (var i = 0; i < _headers.length; i++) {
-      final cell = sheet.cell(CellIndex.indexByColumnRow(columnIndex: i, rowIndex: 0));
-      cell.value = TextCellValue(_headers[i]);
-      cell.cellStyle = headerStyle;
-      sheet.setColumnWidth(i, i == 0 ? 22 : 20);
+      rows.write(sCell('${cols[i]}1', _headers[i], 1)); // style 1 = bold
+    }
+    rows.write('</row>');
+    for (var i = 0; i < _sessionCache.length; i++) {
+      final r = _sessionCache[i];
+      final n = i + 2;
+      rows.write('<row r="$n">'
+          '${sCell('A$n', r['timestamp'] as String)}'
+          '${nCell('B$n', r['elapsed'] as int)}'
+          '${nCell('C$n', r['flow_rate'] as double)}'
+          '${nCell('D$n', r['velocity'] as double)}'
+          '${nCell('E$n', r['torque'] as double)}'
+          '${nCell('F$n', r['rpm'] as double)}'
+          '</row>');
     }
 
-    for (final r in _sessionCache) {
-      sheet.appendRow([
-        TextCellValue(r['timestamp'] as String),
-        IntCellValue(r['elapsed'] as int),
-        DoubleCellValue(r['flow_rate'] as double),
-        DoubleCellValue(r['velocity'] as double),
-        DoubleCellValue(r['torque'] as double),
-        DoubleCellValue(r['rpm'] as double),
-      ]);
+    const xmlHead = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+    final sheetXml = '$xmlHead<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<cols><col min="1" max="1" width="22" customWidth="1"/>'
+        '<col min="2" max="6" width="20" customWidth="1"/></cols>'
+        '<sheetData>$rows</sheetData></worksheet>';
+
+    const contentTypes = '$xmlHead<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        '</Types>';
+
+    const rootRels = '$xmlHead<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>';
+
+    const workbook = '$xmlHead<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Telemetry Log" sheetId="1" r:id="rId1"/></sheets></workbook>';
+
+    const workbookRels = '$xmlHead<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        '</Relationships>';
+
+    const styles = '$xmlHead<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+        '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill></fills>'
+        '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+        '</styleSheet>';
+
+    final archive = Archive();
+    void add(String name, String content) {
+      final b = utf8.encode(content);
+      archive.addFile(ArchiveFile(name, b.length, b));
     }
 
-    final data = book.encode();
-    if (data == null) throw Exception('Could not encode xlsx');
-    return Uint8List.fromList(data);
+    add('[Content_Types].xml', contentTypes);
+    add('_rels/.rels', rootRels);
+    add('xl/workbook.xml', workbook);
+    add('xl/_rels/workbook.xml.rels', workbookRels);
+    add('xl/styles.xml', styles);
+    add('xl/worksheets/sheet1.xml', sheetXml);
+
+    final zipped = ZipEncoder().encode(archive);
+    if (zipped == null) throw Exception('Could not encode xlsx');
+    return Uint8List.fromList(zipped);
   }
 
   String _xmlEscape(String s) => s
@@ -248,13 +298,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
         '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
         '</manifest:manifest>';
 
-    // Use real byte lengths (not string lengths) and store 'mimetype' first, uncompressed.
+    // Use real byte lengths (not string lengths); 'mimetype' must be the first entry.
     final mimeBytes = utf8.encode(mime);
     final contentBytes = utf8.encode(contentXml);
     final manifestBytes = utf8.encode(manifestXml);
 
     final archive = Archive();
-    archive.addFile(ArchiveFile('mimetype', mimeBytes.length, mimeBytes)..compress = false);
+    archive.addFile(ArchiveFile('mimetype', mimeBytes.length, mimeBytes));
     archive.addFile(ArchiveFile('content.xml', contentBytes.length, contentBytes));
     archive.addFile(ArchiveFile('META-INF/manifest.xml', manifestBytes.length, manifestBytes));
 
