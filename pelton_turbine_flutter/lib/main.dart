@@ -261,7 +261,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       icon: Icon(_isRecording ? Icons.stop : Icons.fiber_manual_record),
                       label: Text(_isRecording ? 'Stop Logging' : 'Start Record'),
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: _isRecording ? Colors.red.WithOpacity(0.2) : null,
+                        backgroundColor: _isRecording ? Colors.red.withOpacity(0.2) : null,
                       ),
                     ),
                     const SizedBox(width: 12), // Spacing helper
