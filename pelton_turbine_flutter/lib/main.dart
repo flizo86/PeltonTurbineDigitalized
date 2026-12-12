@@ -73,10 +73,27 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void _parseSensorJson(String rawData) {
     try {
       String cleanedJson = rawData.trim();
+
+      // 1. Fix the missing comma between the flow rate and flow velocity lines
+      if (cleanedJson.contains('"flow_rate_lmin"') && !cleanedJson.contains('"flow_rate_lmin":0.00,')) {
+        // Automatically injects the missing comma if it's not there
+        cleanedJson = cleanedJson.replaceAll(
+          '"flow_rate_lmin":0.00\n', 
+          '"flow_rate_lmin":0.00,\n'
+        );
+        // Fallback for cases where it might use a raw carriage return instead of newline
+        cleanedJson = cleanedJson.replaceAll(
+          '"flow_rate_lmin":0.00\r', 
+          '"flow_rate_lmin":0.00,\r'
+        );
+      }
+
+      // 2. Fix the trailing comma syntax choice at the very end right before the brace
       if (cleanedJson.endsWith(',}')) {
         cleanedJson = cleanedJson.substring(0, cleanedJson.length - 2) + '}';
       }
 
+      // 3. Decode the fully cleaned and validated JSON map structure
       final Map<String, dynamic> data = jsonDecode(cleanedJson);
       
       setState(() {
@@ -86,7 +103,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         _rpm = (data['shaft_rpm'] as num?)?.toDouble() ?? 0.0;
       });
     } catch (e) {
-      // Safely ignore fragments
+      // Gracefully catches formatting anomalies
     }
   }
 
