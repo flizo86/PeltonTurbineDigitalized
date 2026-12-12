@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:archive/archive.dart';
+import 'package:flutter_libserialport/flutter_libserialport.dart';
 
 void main() {
   runApp(const PeltonDashboardApp());
@@ -159,7 +160,8 @@ class _WizardScreenState extends State<WizardScreen> {
   // USB (serial) state
   List<String> _ports = [];
   String? _selectedPort;
-  Process? _serialProc;
+  SerialPort? _serialPort;
+  SerialPortReader? _serialReader;
   StreamSubscription<String>? _serialSub;
   String? _usbError;
   bool _usbBusy = false;
@@ -200,8 +202,7 @@ class _WizardScreenState extends State<WizardScreen> {
     _uiTimer?.cancel();
     _sampleTimer?.cancel();
     _udpSocket?.close();
-    _serialSub?.cancel();
-    _serialProc?.kill();
+    _closeUsb();
     for (final c in _columns) {
       c.name.dispose();
     }
@@ -284,14 +285,10 @@ class _WizardScreenState extends State<WizardScreen> {
     }
   }
 
+  // Works on Windows (COM3...) and Linux (/dev/ttyUSB0...).
   void _refreshPorts() {
     try {
-      final found = Directory('/dev')
-          .listSync()
-          .map((e) => e.path)
-          .where((p) => p.startsWith('/dev/ttyUSB') || p.startsWith('/dev/ttyACM'))
-          .toList()
-        ..sort();
+      final found = List<String>.from(SerialPort.availablePorts)..sort();
       setState(() {
         _ports = found;
         if (!found.contains(_selectedPort)) {
@@ -303,55 +300,65 @@ class _WizardScreenState extends State<WizardScreen> {
     }
   }
 
+  void _onSerialLine(String line) {
+    final l = line.trim();
+    // Ignore the "CPU temperature" text lines and half-received lines.
+    if (l.startsWith('{') && l.endsWith('}') && _source == DataSource.usb) {
+      _parseSensorJson(l);
+    }
+  }
+
   Future<void> _connectUsb() async {
-    final port = _selectedPort;
-    if (port == null) return;
+    final name = _selectedPort;
+    if (name == null) return;
     await _closeUsb();
     setState(() {
       _usbBusy = true;
       _usbError = null;
     });
+    SerialPort? port;
     try {
-      // Configure the port: 115200 baud (matches Serial.begin(115200) in the firmware).
-      final stty = await Process.run('stty', ['-F', port, '115200', 'raw', '-echo', '-hupcl']);
-      if (stty.exitCode != 0) {
-        final msg = '${stty.stderr}'.trim();
-        throw Exception(msg.isEmpty ? 'stty failed (exit ${stty.exitCode})' : msg);
+      port = SerialPort(name);
+      if (!port.openReadWrite()) {
+        throw Exception('${SerialPort.lastError}');
       }
+      port.config = SerialPortConfig()
+        ..baudRate = 115200 // matches Serial.begin(115200) in the firmware
+        ..bits = 8
+        ..parity = SerialPortParity.none
+        ..stopBits = 1;
 
-      // `cat` streams the port; killing it is a clean way to disconnect.
-      final proc = await Process.start('cat', [port]);
-      _serialProc = proc;
-
-      _serialSub = proc.stdout
+      final reader = SerialPortReader(port);
+      final openedPort = port;
+      _serialPort = port;
+      _serialReader = reader;
+      _serialSub = reader.stream
+          .cast<List<int>>()
           .transform(const Utf8Decoder(allowMalformed: true))
           .transform(const LineSplitter())
-          .listen((line) {
-        final l = line.trim();
-        // Ignore the "CPU temperature" text lines and half-received lines.
-        if (l.startsWith('{') && l.endsWith('}') && _source == DataSource.usb) {
-          _parseSensorJson(l);
-        }
-      });
-
-      proc.stderr.transform(const Utf8Decoder(allowMalformed: true)).listen((e) {
-        if (mounted && identical(_serialProc, proc)) {
-          setState(() => _usbError = e.trim());
-        }
-      });
-
-      proc.exitCode.then((code) {
-        if (mounted && identical(_serialProc, proc)) {
-          setState(() {
-            _serialProc = null;
-            _usbError ??= 'Serial port closed (exit $code). Was the USB cable unplugged?';
-          });
-        }
-      });
+          .listen(
+        _onSerialLine,
+        onError: (Object e) {
+          if (mounted && identical(_serialPort, openedPort)) {
+            setState(() => _usbError = 'Serial error: $e');
+          }
+        },
+        onDone: () {
+          if (mounted && identical(_serialPort, openedPort)) {
+            setState(() => _usbError ??= 'Serial port closed. Was the USB cable unplugged?');
+          }
+        },
+      );
     } catch (e) {
+      try {
+        port?.dispose();
+      } catch (_) {}
+      _serialPort = null;
+      _serialReader = null;
       var msg = '$e'.replaceFirst('Exception: ', '');
-      if (msg.contains('Permission denied')) {
-        msg += '\nFix: run  sudo usermod -aG dialout \$USER  then log out and back in.';
+      msg += '\nTip: close any other program using this port (PlatformIO / Arduino serial monitor).';
+      if (Platform.isLinux && msg.toLowerCase().contains('permission')) {
+        msg += '\nOn Linux run  sudo usermod -aG dialout \$USER  then log out and back in.';
       }
       if (mounted) setState(() => _usbError = msg);
     } finally {
@@ -360,11 +367,22 @@ class _WizardScreenState extends State<WizardScreen> {
   }
 
   Future<void> _closeUsb() async {
-    final proc = _serialProc;
-    _serialProc = null;
-    await _serialSub?.cancel();
+    final sub = _serialSub;
+    final reader = _serialReader;
+    final port = _serialPort;
     _serialSub = null;
-    proc?.kill();
+    _serialReader = null;
+    _serialPort = null;
+    try {
+      await sub?.cancel();
+      reader?.close();
+      if (port != null) {
+        if (port.isOpen) port.close();
+        port.dispose();
+      }
+    } catch (e) {
+      debugPrint('Error closing serial port: $e');
+    }
   }
 
   Future<void> _disconnectUsb() async {
@@ -833,7 +851,7 @@ class _WizardScreenState extends State<WizardScreen> {
     } else if (isWifi) {
       title = 'Waiting for the ESP32...';
       detail = 'No data received yet on UDP port $_port.';
-    } else if (_serialProc == null) {
+    } else if (_serialPort == null) {
       title = 'Not connected';
       detail = 'Pick the serial port below and press Connect.';
     } else {
@@ -932,7 +950,7 @@ class _WizardScreenState extends State<WizardScreen> {
   }
 
   Widget _usbPanel() {
-    final open = _serialProc != null;
+    final open = _serialPort != null;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -950,7 +968,7 @@ class _WizardScreenState extends State<WizardScreen> {
                   width: 280,
                   child: _ports.isEmpty
                       ? const Text(
-                          'No /dev/ttyUSB* or /dev/ttyACM* found. Plug in the ESP32, then press refresh.',
+                          'No serial ports found. Plug in the ESP32 with a USB data cable, then press refresh.',
                           style: TextStyle(color: Colors.grey),
                         )
                       : DropdownButton<String>(
@@ -976,7 +994,7 @@ class _WizardScreenState extends State<WizardScreen> {
             ),
             const SizedBox(height: 8),
             const Text(
-              'Baud rate 115200 (matches the firmware). Opening the port may reboot the ESP32.',
+              'Baud rate 115200 (matches the firmware). Opening the port may reboot the ESP32. Close the PlatformIO/Arduino serial monitor first, since only one program can use the port.',
               style: TextStyle(color: Colors.grey, fontSize: 12),
             ),
           ],
