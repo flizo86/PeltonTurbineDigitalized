@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data'; // <--- ADD THIS SYSTEM IMPORT
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:archive/archive.dart';
+import 'package:excel/excel.dart';
 
 void main() {
   runApp(const PeltonDashboardApp());
@@ -45,12 +47,24 @@ class _DashboardScreenState extends State<DashboardScreen> {
   double _velocity = 0.0;
   double _torque = 0.0;
 
-  final int _port = 5001; 
+  final int _port = 5001;
 
   // --- RECORDING ENGINE STATES ---
   bool _isRecording = false;
   final List<Map<String, dynamic>> _sessionCache = [];
+  Timer? _recordTimer;
+  DateTime? _firstSampleTime;
 
+  static const List<String> _headers = [
+    'Timestamp',
+    'Elapsed (s)',
+    'Flow Rate (L/min)',
+    'Flow Velocity (m/s)',
+    'Torque (Nm)',
+    'Shaft Speed (RPM)',
+  ];
+
+  // ---------------------------------------------------------------- UDP
   void _toggleConnection() async {
     if (!_isConnected) {
       try {
@@ -69,7 +83,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         });
         setState(() => _isConnected = true);
       } catch (e) {
-        debugPrint('UDP bind failed: $e');   
+        debugPrint('UDP bind failed: $e');
         _disconnect();
       }
     } else {
@@ -77,145 +91,228 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
-  int _lastLoggedSecond = -1;
-
   void _parseSensorJson(String rawData) {
     try {
       final cleanText = rawData.trim();
 
-      final flowMatch     = RegExp(r'"flow_rate_lmin":\s*([0-9.]+)').firstMatch(cleanText);
+      final flowMatch = RegExp(r'"flow_rate_lmin":\s*([0-9.]+)').firstMatch(cleanText);
       final velocityMatch = RegExp(r'"flow_velocity_ms":\s*([0-9.]+)').firstMatch(cleanText);
-      final torqueMatch   = RegExp(r'"torque_nm":\s*([0-9.]+)').firstMatch(cleanText);
-      final rpmMatch      = RegExp(r'"shaft_rpm":\s*([0-9.]+)').firstMatch(cleanText);
+      final torqueMatch = RegExp(r'"torque_nm":\s*([0-9.]+)').firstMatch(cleanText);
+      final rpmMatch = RegExp(r'"shaft_rpm":\s*([0-9.]+)').firstMatch(cleanText);
 
-      final now = DateTime.now();
-
+      // Only updates the live readouts. Logging is handled by its own timer.
       setState(() {
         if (flowMatch != null) _flowRate = double.tryParse(flowMatch.group(1)!) ?? 0.0;
         if (velocityMatch != null) _velocity = double.tryParse(velocityMatch.group(1)!) ?? 0.0;
         if (torqueMatch != null) _torque = double.tryParse(torqueMatch.group(1)!) ?? 0.0;
         if (rpmMatch != null) _rpm = double.tryParse(rpmMatch.group(1)!) ?? 0.0;
-
-        // Throttling Layer: Only commit to the cache list if a new second has occurred
-        if (_isRecording && now.second != _lastLoggedSecond) {
-          _lastLoggedSecond = now.second;
-          _sessionCache.add({
-            'timestamp': now.toIso8601String(),
-            'flow_rate': _flowRate,
-            'velocity': _velocity,
-            'torque': _torque,
-            'rpm': _rpm,
-          });
-        }
       });
     } catch (e) {
-      // Prevent UI crash
+      // Prevent UI crash on incomplete frames
     }
   }
 
+  // ---------------------------------------------------------- RECORDING
+  // A fixed 1 s timer samples the latest values, so every row is exactly
+  // one second apart no matter when the Wi-Fi packets arrive.
   void _toggleRecording() {
-    setState(() {
-      _isRecording = !_isRecording;
-    });
+    if (_isRecording) {
+      _stopRecording();
+    } else {
+      _startRecording();
+    }
   }
 
-  void _exportSpreadsheet() async {
-    if (_sessionCache.isEmpty) return;
+  void _startRecording() {
+    setState(() => _isRecording = true);
+    _takeSample(); // first row immediately
+    _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) => _takeSample());
+  }
 
-    String? outputFile = await FilePicker.platform.saveFile(
-      dialogTitle: 'Export Telemetry Log Spreadsheet',
-      fileName: 'pelton_run_${DateTime.now().millisecondsSinceEpoch}.ods',
-      type: FileType.custom,
-      allowedExtensions: ['ods', 'csv'],
-    );
+  void _stopRecording() {
+    _recordTimer?.cancel();
+    _recordTimer = null;
+    if (mounted) setState(() => _isRecording = false);
+  }
 
-    if (outputFile == null) return;
-
-    Uint8List finalBytes;
-
-    if (outputFile.toLowerCase().endsWith('.csv')) {
-      StringBuffer csvBuffer = StringBuffer();
-      csvBuffer.writeln('Timestamp,Flow Rate (L/min),Flow Velocity (m/s),Torque (Nm),Shaft Speed (RPM)');
-      for (var row in _sessionCache) {
-        csvBuffer.writeln('${row['timestamp']},${row['flow_rate']},${row['velocity']},${row['torque']},${row['rpm']}');
-      }
-      finalBytes = Uint8List.fromList(utf8.encode(csvBuffer.toString()));
-    } else {
-      if (!outputFile.toLowerCase().endsWith('.ods')) {
-        outputFile += '.ods';
-      }
-
-      // --- COMPILE A GENUINE OPEN DOCUMENT SPREADSHEET ZIP ARCHIVE ---
-      final archive = Archive();
-
-      // File A: Define content payload schema parameters
-      final contentXml = '''<?xml version="1.0" encoding="UTF-8"?>
-<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">
-  <office:body>
-    <office:spreadsheet>
-      <table:table table:name="Telemetry Log">
-        <table:table-row>
-          <table:table-cell office:value-type="string"><text:p>Timestamp</text:p></table:table-cell>
-          <table:table-cell office:value-type="string"><text:p>Flow Rate (L/min)</text:p></table:table-cell>
-          <table:table-cell office:value-type="string"><text:p>Flow Velocity (m/s)</text:p></table:table-cell>
-          <table:table-cell office:value-type="string"><text:p>Torque (Nm)</text:p></table:table-cell>
-          <table:table-cell office:value-type="string"><text:p>Shaft Speed (RPM)</text:p></table:table-cell>
-        </table:table-row>
-        ${_sessionCache.map((row) => '''
-        <table:table-row>
-          <table:table-cell office:value-type="string"><text:p>${row['timestamp']}</text:p></table:table-cell>
-          <table:table-cell office:value="${row['flow_rate']}" office:value-type="float"><text:p>${row['flow_rate']}</text:p></table:table-cell>
-          <table:table-cell office:value="${row['velocity']}" office:value-type="float"><text:p>${row['velocity']}</text:p></table:table-cell>
-          <table:table-cell office:value="${row['torque']}" office:value-type="float"><text:p>${row['torque']}</text:p></table:table-cell>
-          <table:table-cell office:value="${row['rpm']}" office:value-type="float"><text:p>${row['rpm']}</text:p></table:table-cell>
-        </table:table-row>''').join('')}
-      </table:table>
-    </office:spreadsheet>
-  </office:body>
-</office:document-content>''';
-
-      // File B: Add standard system manifest tracking entries
-      final manifestXml = '''<?xml version="1.0" encoding="UTF-8"?>
-<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">
-  <manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis:opendocument.spreadsheet"/>
-  <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
-</manifest:manifest>''';
-
-      // Package everything into the internal zip folder parameters
-      archive.addFile(ArchiveFile('mimetype', 38, utf8.encode('application/vnd.oasis:opendocument.spreadsheet')));
-      archive.addFile(ArchiveFile('content.xml', contentXml.length, utf8.encode(contentXml)));
-      archive.addFile(ArchiveFile('META-INF/manifest.xml', manifestXml.length, utf8.encode(manifestXml)));
-
-      finalBytes = Uint8List.fromList(ZipEncoder().encode(archive)!);
-    }
-
-    try {
-      await File(outputFile).writeAsBytes(finalBytes);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Spreadsheet saved successfully!'), backgroundColor: Colors.green),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error writing file: $e'), backgroundColor: Colors.redAccent),
-        );
-      }
-    }
+  void _takeSample() {
+    final now = DateTime.now();
+    _firstSampleTime ??= DateTime(now.year, now.month, now.day, now.hour, now.minute, now.second);
+    final n = _sessionCache.length; // row index = whole seconds since the first row
+    final t = _firstSampleTime!.add(Duration(seconds: n));
+    setState(() {
+      _sessionCache.add({
+        'timestamp': _fmt(t),
+        'elapsed': n,
+        'flow_rate': _flowRate,
+        'velocity': _velocity,
+        'torque': _torque,
+        'rpm': _rpm,
+      });
+    });
   }
 
   void _clearCache() {
     setState(() {
       _sessionCache.clear();
+      _firstSampleTime = null;
     });
   }
 
+  String _p2(int v) => v.toString().padLeft(2, '0');
+
+  String _fmt(DateTime d) =>
+      '${d.year}-${_p2(d.month)}-${_p2(d.day)} ${_p2(d.hour)}:${_p2(d.minute)}:${_p2(d.second)}';
+
+  // ------------------------------------------------------------- EXPORT
+  Uint8List _buildCsv() {
+    final sb = StringBuffer();
+    sb.writeln(_headers.join(','));
+    for (final r in _sessionCache) {
+      sb.writeln('${r['timestamp']},${r['elapsed']},${r['flow_rate']},'
+          '${r['velocity']},${r['torque']},${r['rpm']}');
+    }
+    return Uint8List.fromList(utf8.encode(sb.toString()));
+  }
+
+  Uint8List _buildXlsx() {
+    final book = Excel.createExcel();
+    const sheetName = 'Telemetry Log';
+    book.rename('Sheet1', sheetName);
+    final sheet = book[sheetName];
+
+    final headerStyle = CellStyle(bold: true);
+    for (var i = 0; i < _headers.length; i++) {
+      final cell = sheet.cell(CellIndex.indexByColumnRow(columnIndex: i, rowIndex: 0));
+      cell.value = TextCellValue(_headers[i]);
+      cell.cellStyle = headerStyle;
+      sheet.setColumnWidth(i, i == 0 ? 22 : 20);
+    }
+
+    for (final r in _sessionCache) {
+      sheet.appendRow([
+        TextCellValue(r['timestamp'] as String),
+        IntCellValue(r['elapsed'] as int),
+        DoubleCellValue(r['flow_rate'] as double),
+        DoubleCellValue(r['velocity'] as double),
+        DoubleCellValue(r['torque'] as double),
+        DoubleCellValue(r['rpm'] as double),
+      ]);
+    }
+
+    final data = book.encode();
+    if (data == null) throw Exception('Could not encode xlsx');
+    return Uint8List.fromList(data);
+  }
+
+  String _xmlEscape(String s) => s
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;');
+
+  Uint8List _buildOds() {
+    const mime = 'application/vnd.oasis.opendocument.spreadsheet'; // dot, not colon!
+
+    String strCell(String v) =>
+        '<table:table-cell office:value-type="string"><text:p>${_xmlEscape(v)}</text:p></table:table-cell>';
+    String numCell(num v) =>
+        '<table:table-cell office:value-type="float" office:value="$v"><text:p>$v</text:p></table:table-cell>';
+
+    final rows = StringBuffer();
+    rows.write('<table:table-row>${_headers.map(strCell).join()}</table:table-row>');
+    for (final r in _sessionCache) {
+      rows.write('<table:table-row>'
+          '${strCell(r['timestamp'] as String)}'
+          '${numCell(r['elapsed'] as int)}'
+          '${numCell(r['flow_rate'] as double)}'
+          '${numCell(r['velocity'] as double)}'
+          '${numCell(r['torque'] as double)}'
+          '${numCell(r['rpm'] as double)}'
+          '</table:table-row>');
+    }
+
+    final contentXml = '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-content '
+        'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+        'office:version="1.2">'
+        '<office:body><office:spreadsheet>'
+        '<table:table table:name="Telemetry Log">$rows</table:table>'
+        '</office:spreadsheet></office:body></office:document-content>';
+
+    final manifestXml = '<?xml version="1.0" encoding="UTF-8"?>'
+        '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" '
+        'manifest:version="1.2">'
+        '<manifest:file-entry manifest:full-path="/" manifest:media-type="$mime"/>'
+        '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+        '</manifest:manifest>';
+
+    // Use real byte lengths (not string lengths) and store 'mimetype' first, uncompressed.
+    final mimeBytes = utf8.encode(mime);
+    final contentBytes = utf8.encode(contentXml);
+    final manifestBytes = utf8.encode(manifestXml);
+
+    final archive = Archive();
+    archive.addFile(ArchiveFile('mimetype', mimeBytes.length, mimeBytes)..compress = false);
+    archive.addFile(ArchiveFile('content.xml', contentBytes.length, contentBytes));
+    archive.addFile(ArchiveFile('META-INF/manifest.xml', manifestBytes.length, manifestBytes));
+
+    final zipped = ZipEncoder().encode(archive);
+    if (zipped == null) throw Exception('Could not encode ods');
+    return Uint8List.fromList(zipped);
+  }
+
+  Future<void> _export(String ext) async {
+    if (_sessionCache.isEmpty) return;
+
+    try {
+      final Uint8List bytes = switch (ext) {
+        'xlsx' => _buildXlsx(),
+        'ods' => _buildOds(),
+        _ => _buildCsv(),
+      };
+
+      final resultUri = await FilePicker.saveFile(
+        dialogTitle: 'Export Telemetry Log (.$ext)',
+        fileName: 'pelton_run_${DateTime.now().millisecondsSinceEpoch}.$ext',
+        type: FileType.custom,
+        allowedExtensions: [ext],
+        bytes: bytes,
+      );
+
+      if (resultUri == null) return; // dialog cancelled
+
+      String outputFile = resultUri.path;
+      if (!outputFile.toLowerCase().endsWith('.$ext')) {
+        outputFile += '.$ext';
+      }
+
+      await File(outputFile).writeAsBytes(bytes);
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Saved ${_sessionCache.length} rows to $outputFile'), backgroundColor: Colors.green),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Export failed: $e'), backgroundColor: Colors.redAccent),
+        );
+      }
+    }
+  }
+
+  // --------------------------------------------------------- LIFECYCLE
   void _disconnect() {
+    _recordTimer?.cancel();
+    _recordTimer = null;
+    _udpSocket?.close();
+    if (!mounted) return;
     setState(() {
       _isConnected = false;
       _isRecording = false;
-      _udpSocket?.close();
       _rpm = 0.0;
       _flowRate = 0.0;
       _velocity = 0.0;
@@ -225,12 +322,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   @override
   void dispose() {
+    _recordTimer?.cancel();
     _udpSocket?.close();
     super.dispose();
   }
 
+  // ---------------------------------------------------------------- UI
   @override
   Widget build(BuildContext context) {
+    final canExport = !_isRecording && _sessionCache.isNotEmpty;
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('Pelton Turbine Digitalization Dashboard'),
@@ -238,11 +339,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
         actions: [
           IconButton(
             icon: Icon(Icons.refresh, color: _isConnected ? Colors.greenAccent : Colors.grey),
-            onPressed: _isConnected ? null : _toggleConnection, 
+            onPressed: _isConnected ? null : _toggleConnection,
           ),
         ],
       ),
-      body: Padding(
+      // Scrollable body: resizing the window can never cause an overflow.
+      body: SingleChildScrollView(
         padding: const EdgeInsets.all(16.0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -250,60 +352,82 @@ class _DashboardScreenState extends State<DashboardScreen> {
             Card(
               child: ListTile(
                 leading: Icon(
-                  Icons.circle, 
-                  color: _isConnected ? Colors.greenAccent : Colors.redAccent
+                  Icons.circle,
+                  color: _isConnected ? Colors.greenAccent : Colors.redAccent,
                 ),
                 title: const Text('ESP32 UDP Stream Status'),
-                subtitle: Text(_isConnected 
-                  ? 'Listening - Bound to UDP Port $_port' 
-                  : 'Disconnected - Connect to \"PeltonTurbineESP32\" Wi-Fi first'),
+                subtitle: Text(_isConnected
+                    ? 'Listening - Bound to UDP Port $_port'
+                    : 'Disconnected - Connect to "PeltonTurbineESP32" Wi-Fi first'),
                 trailing: ElevatedButton(
                   onPressed: _toggleConnection,
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: _isConnected ? Colors.redAccent.withOpacity(0.2) : null,
+                    backgroundColor: _isConnected ? Colors.redAccent.withValues(alpha: 0.2) : null,
                   ),
                   child: Text(_isConnected ? 'Disconnect' : 'Connect'),
                 ),
               ),
             ),
             const SizedBox(height: 12),
-            
-            // --- DATA RECORDER COMMAND COCKPIT PANEL ---
+
+            // --- DATA RECORDER PANEL (Wrap = buttons flow onto a new line when narrow) ---
             Card(
               color: const Color(0xFF161616),
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
-                child: Row(
+                child: Wrap(
+                  spacing: 12,
+                  runSpacing: 10,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Icon(
                       _isRecording ? Icons.fiber_manual_record : Icons.radio_button_off,
                       color: _isRecording ? Colors.redAccent : Colors.grey,
                     ),
-                    const SizedBox(width: 12),
                     Text(
-                      'Data Logger Cache: ${_sessionCache.length} frames recorded',
+                      'Data Logger Cache: ${_sessionCache.length} rows recorded',
                       style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                     ),
-                    const Spacer(),
-                    // Clean single button layout that opens the system Save As window
-                    // INSERT THIS RECORD BUTTON RIGHT HERE:
                     ElevatedButton.icon(
                       onPressed: _isConnected ? _toggleRecording : null,
                       icon: Icon(_isRecording ? Icons.stop : Icons.fiber_manual_record),
                       label: Text(_isRecording ? 'Stop Logging' : 'Start Record'),
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: _isRecording ? Colors.red.withOpacity(0.2) : null,
+                        backgroundColor: _isRecording ? Colors.red.withValues(alpha: 0.2) : null,
                       ),
                     ),
-                    const SizedBox(width: 12), // Spacing helper
-                    ElevatedButton.icon(
-                      onPressed: (!_isRecording && _sessionCache.isNotEmpty) ? _exportSpreadsheet : null,
-                      icon: const Icon(Icons.save_as),
-                      label: const Text('Export Spreadsheet'),
+                    // Format picker: choose the file type, then the save dialog opens.
+                    PopupMenuButton<String>(
+                      enabled: canExport,
+                      tooltip: 'Choose export format',
+                      onSelected: _export,
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(value: 'xlsx', child: Text('Excel Workbook (.xlsx)')),
+                        PopupMenuItem(value: 'ods', child: Text('LibreOffice Spreadsheet (.ods)')),
+                        PopupMenuItem(value: 'csv', child: Text('CSV (.csv)')),
+                      ],
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: canExport ? Colors.blueGrey.shade700 : Colors.grey.shade800,
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.save_as, color: canExport ? Colors.white : Colors.grey),
+                            const SizedBox(width: 8),
+                            Text(
+                              'Export As...',
+                              style: TextStyle(color: canExport ? Colors.white : Colors.grey),
+                            ),
+                            Icon(Icons.arrow_drop_down, color: canExport ? Colors.white : Colors.grey),
+                          ],
+                        ),
+                      ),
                     ),
-                    const SizedBox(width: 12),
                     TextButton.icon(
-                      onPressed: _sessionCache.isNotEmpty ? _clearCache : null,
+                      onPressed: _sessionCache.isNotEmpty && !_isRecording ? _clearCache : null,
                       icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
                       label: const Text('Clear', style: TextStyle(color: Colors.redAccent)),
                     ),
@@ -317,19 +441,23 @@ class _DashboardScreenState extends State<DashboardScreen> {
               style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 12),
-            Expanded(
-              child: GridView.count(
-                crossAxisCount: 4,
+
+            // Fixed card height + as many columns as fit: no aspect-ratio overflow.
+            GridView(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 320,
+                mainAxisExtent: 190,
                 crossAxisSpacing: 16,
                 mainAxisSpacing: 16,
-                childAspectRatio: 1.1,
-                children: [
-                  _buildTelemetryCard('Water Flow Rate', _flowRate.toStringAsFixed(2), 'L/min', Icons.water_drop),
-                  _buildTelemetryCard('Flow Velocity', _velocity.toStringAsFixed(2), 'm/s', Icons.speed),
-                  _buildTelemetryCard('Shaft Speed', _rpm.toStringAsFixed(1), 'RPM', Icons.autorenew),
-                  _buildTelemetryCard('Torque Output', _torque.toStringAsFixed(2), 'Nm', Icons.bolt),
-                ],
               ),
+              children: [
+                _buildTelemetryCard('Water Flow Rate', _flowRate.toStringAsFixed(2), 'L/min', Icons.water_drop),
+                _buildTelemetryCard('Flow Velocity', _velocity.toStringAsFixed(2), 'm/s', Icons.speed),
+                _buildTelemetryCard('Shaft Speed', _rpm.toStringAsFixed(1), 'RPM', Icons.autorenew),
+                _buildTelemetryCard('Torque Output', _torque.toStringAsFixed(2), 'Nm', Icons.bolt),
+              ],
             ),
           ],
         ),
@@ -348,17 +476,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
           children: [
             Icon(icon, size: 40, color: Colors.blueAccent),
             const SizedBox(height: 12),
-            Text(title, style: const TextStyle(fontSize: 16, color: Colors.grey)),
+            Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 16, color: Colors.grey),
+            ),
             const SizedBox(height: 8),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.baseline,
-              textBaseline: TextBaseline.alphabetic,
-              children: [
-                Text(value, style: const TextStyle(fontSize: 32, fontWeight: FontWeight.bold)),
-                const SizedBox(width: 4),
-                Text(unit, style: const TextStyle(fontSize: 16, color: Colors.grey)),
-              ],
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                children: [
+                  Text(value, style: const TextStyle(fontSize: 32, fontWeight: FontWeight.bold)),
+                  const SizedBox(width: 4),
+                  Text(unit, style: const TextStyle(fontSize: 16, color: Colors.grey)),
+                ],
+              ),
             ),
           ],
         ),
