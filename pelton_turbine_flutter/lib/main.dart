@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data'; // <--- ADD THIS SYSTEM IMPORT
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:archive/archive.dart';
 
 void main() {
   runApp(const PeltonDashboardApp());
@@ -121,56 +122,86 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void _exportSpreadsheet() async {
     if (_sessionCache.isEmpty) return;
 
-    // Generate Open Document Spreadsheet XML format layout data string by default
-    StringBuffer odsBuffer = StringBuffer();
-    odsBuffer.writeln('<?xml version="1.0" encoding="UTF-8"?>');
-    odsBuffer.writeln('<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">');
-    odsBuffer.writeln('<office:body><office:spreadsheet><table:table table:name="Telemetry Log">');
-    odsBuffer.writeln('<table:table-row>');
-    for (var header in ['Timestamp', 'Flow Rate (L/min)', 'Flow Velocity (m/s)', 'Torque (Nm)', 'Shaft Speed (RPM)']) {
-      odsBuffer.writeln('<table:table-cell office:value-type="string"><text:p>$header</text:p></table:table-cell>');
-    }
-    odsBuffer.writeln('</table:table-row>');
-    for (var row in _sessionCache) {
-      odsBuffer.writeln('<table:table-row>');
-      odsBuffer.writeln('<table:table-cell office:value-type="string"><text:p>${row['timestamp']}</text:p></table:table-cell>');
-      odsBuffer.writeln('<table:table-cell office:value="${row['flow_rate']}" office:value-type="float"><text:p>${row['flow_rate']}</text:p></table:table-cell>');
-      odsBuffer.writeln('<table:table-cell office:value="${row['velocity']}" office:value-type="float"><text:p>${row['velocity']}</text:p></table:table-cell>');
-      odsBuffer.writeln('<table:table-cell office:value="${row['torque']}" office:value-type="float"><text:p>${row['torque']}</text:p></table:table-cell>');
-      odsBuffer.writeln('<table:table-cell office:value="${row['rpm']}" office:value-type="float"><text:p>${row['rpm']}</text:p></table:table-cell>');
-      odsBuffer.writeln('</table:table-row>');
-    }
-    odsBuffer.writeln('</table:table></office:spreadsheet></office:body></office:document-content>');
-
-    // Open a single save dialog box that allows choosing either extension profile
-    final resultUri = await FilePicker.saveFile(
+    String? outputFile = await FilePicker.platform.saveFile(
       dialogTitle: 'Export Telemetry Log Spreadsheet',
       fileName: 'pelton_run_${DateTime.now().millisecondsSinceEpoch}.ods',
       type: FileType.custom,
       allowedExtensions: ['ods', 'csv'],
-      bytes: Uint8List.fromList(utf8.encode(odsBuffer.toString())),
     );
 
-    if (resultUri == null) return;
+    if (outputFile == null) return;
 
-    // Check if the user manually typed or renamed the output file extension to .csv
-    if (resultUri.path.toLowerCase().endsWith('.csv')) {
+    Uint8List finalBytes;
+
+    if (outputFile.toLowerCase().endsWith('.csv')) {
       StringBuffer csvBuffer = StringBuffer();
       csvBuffer.writeln('Timestamp,Flow Rate (L/min),Flow Velocity (m/s),Torque (Nm),Shaft Speed (RPM)');
       for (var row in _sessionCache) {
         csvBuffer.writeln('${row['timestamp']},${row['flow_rate']},${row['velocity']},${row['torque']},${row['rpm']}');
       }
-      try {
-        // Rewrite the file with CSV formatted text tables if selected
-        final file = File(resultUri.path);
-        await file.writeAsString(csvBuffer.toString());
-      } catch (_) {}
+      finalBytes = Uint8List.fromList(utf8.encode(csvBuffer.toString()));
+    } else {
+      if (!outputFile.toLowerCase().endsWith('.ods')) {
+        outputFile += '.ods';
+      }
+
+      // --- COMPILE A GENUINE OPEN DOCUMENT SPREADSHEET ZIP ARCHIVE ---
+      final archive = Archive();
+
+      // File A: Define content payload schema parameters
+      final contentXml = '''<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">
+  <office:body>
+    <office:spreadsheet>
+      <table:table table:name="Telemetry Log">
+        <table:table-row>
+          <table:table-cell office:value-type="string"><text:p>Timestamp</text:p></table:table-cell>
+          <table:table-cell office:value-type="string"><text:p>Flow Rate (L/min)</text:p></table:table-cell>
+          <table:table-cell office:value-type="string"><text:p>Flow Velocity (m/s)</text:p></table:table-cell>
+          <table:table-cell office:value-type="string"><text:p>Torque (Nm)</text:p></table:table-cell>
+          <table:table-cell office:value-type="string"><text:p>Shaft Speed (RPM)</text:p></table:table-cell>
+        </table:table-row>
+        ${_sessionCache.map((row) => '''
+        <table:table-row>
+          <table:table-cell office:value-type="string"><text:p>${row['timestamp']}</text:p></table:table-cell>
+          <table:table-cell office:value="${row['flow_rate']}" office:value-type="float"><text:p>${row['flow_rate']}</text:p></table:table-cell>
+          <table:table-cell office:value="${row['velocity']}" office:value-type="float"><text:p>${row['velocity']}</text:p></table:table-cell>
+          <table:table-cell office:value="${row['torque']}" office:value-type="float"><text:p>${row['torque']}</text:p></table:table-cell>
+          <table:table-cell office:value="${row['rpm']}" office:value-type="float"><text:p>${row['rpm']}</text:p></table:table-cell>
+        </table:table-row>''').join('')}
+      </table:table>
+    </office:spreadsheet>
+  </office:body>
+</office:document-content>''';
+
+      // File B: Add standard system manifest tracking entries
+      final manifestXml = '''<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">
+  <manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis:opendocument.spreadsheet"/>
+  <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+</manifest:manifest>''';
+
+      // Package everything into the internal zip folder parameters
+      archive.addFile(ArchiveFile('mimetype', 38, utf8.encode('application/vnd.oasis:opendocument.spreadsheet')));
+      archive.addFile(ArchiveFile('content.xml', contentXml.length, utf8.encode(contentXml)));
+      archive.addFile(ArchiveFile('META-INF/manifest.xml', manifestXml.length, utf8.encode(manifestXml)));
+
+      finalBytes = Uint8List.fromList(ZipEncoder().encode(archive)!);
     }
 
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Spreadsheet saved successfully!'), backgroundColor: Colors.green),
-      );
+    try {
+      await File(outputFile).writeAsBytes(finalBytes);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Spreadsheet saved successfully!'), backgroundColor: Colors.green),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error writing file: $e'), backgroundColor: Colors.redAccent),
+        );
+      }
     }
   }
 
