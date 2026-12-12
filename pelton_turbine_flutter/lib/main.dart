@@ -125,8 +125,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
 
     // Trigger the platform-native Save As prompt window
-    String? outputFile = await FilePicker.platform.saveFile(
-      dialogTitle: 'Export Telemetry Log Spreadsheet',
+    String? outputFile = await FilePicker.instance.saveFile(      dialogTitle: 'Export Telemetry Log Spreadsheet',
       fileName: 'pelton_test_run_${DateTime.now().millisecondsSinceEpoch}.csv',
       type: FileType.custom,
       allowedExtensions: ['csv'],
