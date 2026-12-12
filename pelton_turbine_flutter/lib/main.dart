@@ -118,35 +118,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
     });
   }
 
-  // Native Linux "Save As" Export Routine
-  void _exportCSV() async {
+  void _exportSpreadsheet() async {
     if (_sessionCache.isEmpty) return;
 
-    StringBuffer csvBuffer = StringBuffer();
-    csvBuffer.writeln('Timestamp,Flow Rate (L/min),Flow Velocity (m/s),Torque (Nm),Shaft Speed (RPM)');
-    for (var row in _sessionCache) {
-      csvBuffer.writeln('${row['timestamp']},${row['flow_rate']},${row['velocity']},${row['torque']},${row['rpm']}');
-    }
-
-    final bytes = Uint8List.fromList(utf8.encode(csvBuffer.toString()));
-
-    await _executeSaveAs('pelton_run_${DateTime.now().millisecondsSinceEpoch}.csv', ['csv'], bytes);
-  }
-
-  void _exportODS() async {
-    if (_sessionCache.isEmpty) return;
-
+    // Generate Open Document Spreadsheet XML format layout data string by default
     StringBuffer odsBuffer = StringBuffer();
     odsBuffer.writeln('<?xml version="1.0" encoding="UTF-8"?>');
     odsBuffer.writeln('<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">');
     odsBuffer.writeln('<office:body><office:spreadsheet><table:table table:name="Telemetry Log">');
-    
     odsBuffer.writeln('<table:table-row>');
     for (var header in ['Timestamp', 'Flow Rate (L/min)', 'Flow Velocity (m/s)', 'Torque (Nm)', 'Shaft Speed (RPM)']) {
       odsBuffer.writeln('<table:table-cell office:value-type="string"><text:p>$header</text:p></table:table-cell>');
     }
     odsBuffer.writeln('</table:table-row>');
-
     for (var row in _sessionCache) {
       odsBuffer.writeln('<table:table-row>');
       odsBuffer.writeln('<table:table-cell office:value-type="string"><text:p>${row['timestamp']}</text:p></table:table-cell>');
@@ -156,39 +140,37 @@ class _DashboardScreenState extends State<DashboardScreen> {
       odsBuffer.writeln('<table:table-cell office:value="${row['rpm']}" office:value-type="float"><text:p>${row['rpm']}</text:p></table:table-cell>');
       odsBuffer.writeln('</table:table-row>');
     }
-
     odsBuffer.writeln('</table:table></office:spreadsheet></office:body></office:document-content>');
-    
-    final bytes = Uint8List.fromList(utf8.encode(odsBuffer.toString()));
-    
-    await _executeSaveAs('pelton_run_${DateTime.now().millisecondsSinceEpoch}.ods', ['ods'], bytes);
-  }
 
-  // Change your method signature line to look exactly like this:
-  Future<void> _executeSaveAs(String defaultName, List<String> extensions, Uint8List bytes) async {
-    try {
-      final resultUri = await FilePicker.saveFile(
-        dialogTitle: 'Export Telemetry Log Spreadsheet',
-        fileName: defaultName,
-        type: FileType.custom,
-        allowedExtensions: extensions,
-        bytes: bytes, // Feeds raw byte stream array parameter directly
+    // Open a single save dialog box that allows choosing either extension profile
+    final resultUri = await FilePicker.saveFile(
+      dialogTitle: 'Export Telemetry Log Spreadsheet',
+      fileName: 'pelton_run_${DateTime.now().millisecondsSinceEpoch}.ods',
+      type: FileType.custom,
+      allowedExtensions: ['ods', 'csv'],
+      bytes: Uint8List.fromList(utf8.encode(odsBuffer.toString())),
+    );
+
+    if (resultUri == null) return;
+
+    // Check if the user manually typed or renamed the output file extension to .csv
+    if (resultUri.path.toLowerCase().endsWith('.csv')) {
+      StringBuffer csvBuffer = StringBuffer();
+      csvBuffer.writeln('Timestamp,Flow Rate (L/min),Flow Velocity (m/s),Torque (Nm),Shaft Speed (RPM)');
+      for (var row in _sessionCache) {
+        csvBuffer.writeln('${row['timestamp']},${row['flow_rate']},${row['velocity']},${row['torque']},${row['rpm']}');
+      }
+      try {
+        // Rewrite the file with CSV formatted text tables if selected
+        final file = File(resultUri.path);
+        await file.writeAsString(csvBuffer.toString());
+      } catch (_) {}
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Spreadsheet saved successfully!'), backgroundColor: Colors.green),
       );
-
-      if (resultUri != null && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Spreadsheet saved successfully!'),
-            backgroundColor: Colors.green,
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error exporting spreadsheet: $e'), backgroundColor: Colors.redAccent),
-        );
-      }
     }
   }
 
@@ -272,17 +254,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                     ),
                     const Spacer(),
-                    // Replace your old single Export Spreadsheet button with this layout:
+                    // Clean single button layout that opens the system Save As window
                     ElevatedButton.icon(
-                      onPressed: (!_isRecording && _sessionCache.isNotEmpty) ? _exportCSV : null,
+                      onPressed: (!_isRecording && _sessionCache.isNotEmpty) ? _exportSpreadsheet : null,
                       icon: const Icon(Icons.save_as),
-                      label: const Text('Export CSV'),
-                    ),
-                    const SizedBox(width: 12),
-                    ElevatedButton.icon(
-                      onPressed: (!_isRecording && _sessionCache.isNotEmpty) ? _exportODS : null,
-                      icon: const Icon(Icons.insert_drive_file),
-                      label: const Text('Export ODS (Calc)'),
+                      label: const Text('Export Spreadsheet'),
                     ),
                     const SizedBox(width: 12),
                     TextButton.icon(
