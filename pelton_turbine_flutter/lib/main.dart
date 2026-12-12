@@ -87,6 +87,9 @@ const SensorDef kTorqueSensor = SensorDef(
 
 const List<SensorDef> kSensors = [kFlowSensor, kRpmSensor, kTorqueSensor];
 
+// Where the ESP32 data comes from.
+enum DataSource { wifi, usb }
+
 // One column the user adds: a name + a unit, tied to one sensor.
 class LogColumn {
   final SensorDef sensor;
@@ -136,7 +139,7 @@ class WizardScreen extends StatefulWidget {
 
 class _WizardScreenState extends State<WizardScreen> {
   static const int _port = 5001;
-  static const Duration _staleAfter = Duration(seconds: 3);
+  static const Duration _staleAfter = Duration(seconds: 6);
   static const Color _sidebarColor = Color(0xFF0F4C81);
   static const Map<int, String> _intervals = {
     250: '0.25 s  (4 Hz)',
@@ -149,8 +152,17 @@ class _WizardScreenState extends State<WizardScreen> {
   int _page = 0; // 0 = connect, 1 = sensors & record
 
   // --- live data / connection ---
+  DataSource _source = DataSource.wifi;
   RawDatagramSocket? _udpSocket;
   String? _bindError;
+
+  // USB (serial) state
+  List<String> _ports = [];
+  String? _selectedPort;
+  Process? _serialProc;
+  StreamSubscription<String>? _serialSub;
+  String? _usbError;
+  bool _usbBusy = false;
   DateTime? _lastPacket;
   final Map<String, double> _live = {
     'flow_rate': 0.0,
@@ -188,6 +200,8 @@ class _WizardScreenState extends State<WizardScreen> {
     _uiTimer?.cancel();
     _sampleTimer?.cancel();
     _udpSocket?.close();
+    _serialSub?.cancel();
+    _serialProc?.kill();
     for (final c in _columns) {
       c.name.dispose();
     }
@@ -203,11 +217,18 @@ class _WizardScreenState extends State<WizardScreen> {
         _port,
         reuseAddress: true,
       );
+      if (_source != DataSource.wifi) {
+        // The user switched to USB while we were binding.
+        socket.close();
+        return;
+      }
       socket.listen((RawSocketEvent event) {
         if (event == RawSocketEvent.read) {
           Datagram? d = socket.receive();
           while (d != null) {
-            _parseSensorJson(utf8.decode(d.data, allowMalformed: true));
+            if (_source == DataSource.wifi) {
+              _parseSensorJson(utf8.decode(d.data, allowMalformed: true));
+            }
             d = socket.receive();
           }
         }
@@ -238,6 +259,117 @@ class _WizardScreenState extends State<WizardScreen> {
       if (tq != null) _live['torque'] = tq;
       if (rpm != null) _live['rpm'] = rpm;
     });
+  }
+
+  // ------------------------------------------------------------ SOURCE / USB
+  String get _sourceLabel =>
+      _source == DataSource.wifi ? 'Wi-Fi (UDP)' : 'USB cable (${_selectedPort ?? 'serial'})';
+
+  Future<void> _setSource(DataSource next) async {
+    if (next == _source) return;
+    _udpSocket?.close();
+    _udpSocket = null;
+    await _closeUsb();
+    setState(() {
+      _source = next;
+      _lastPacket = null;
+      _bindError = null;
+      _usbError = null;
+      _live.updateAll((key, value) => 0.0);
+    });
+    if (next == DataSource.wifi) {
+      await _bindSocket();
+    } else {
+      _refreshPorts();
+    }
+  }
+
+  void _refreshPorts() {
+    try {
+      final found = Directory('/dev')
+          .listSync()
+          .map((e) => e.path)
+          .where((p) => p.startsWith('/dev/ttyUSB') || p.startsWith('/dev/ttyACM'))
+          .toList()
+        ..sort();
+      setState(() {
+        _ports = found;
+        if (!found.contains(_selectedPort)) {
+          _selectedPort = found.isEmpty ? null : found.first;
+        }
+      });
+    } catch (e) {
+      setState(() => _usbError = 'Could not list serial ports: $e');
+    }
+  }
+
+  Future<void> _connectUsb() async {
+    final port = _selectedPort;
+    if (port == null) return;
+    await _closeUsb();
+    setState(() {
+      _usbBusy = true;
+      _usbError = null;
+    });
+    try {
+      // Configure the port: 115200 baud (matches Serial.begin(115200) in the firmware).
+      final stty = await Process.run('stty', ['-F', port, '115200', 'raw', '-echo', '-hupcl']);
+      if (stty.exitCode != 0) {
+        final msg = '${stty.stderr}'.trim();
+        throw Exception(msg.isEmpty ? 'stty failed (exit ${stty.exitCode})' : msg);
+      }
+
+      // `cat` streams the port; killing it is a clean way to disconnect.
+      final proc = await Process.start('cat', [port]);
+      _serialProc = proc;
+
+      _serialSub = proc.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen((line) {
+        final l = line.trim();
+        // Ignore the "CPU temperature" text lines and half-received lines.
+        if (l.startsWith('{') && l.endsWith('}') && _source == DataSource.usb) {
+          _parseSensorJson(l);
+        }
+      });
+
+      proc.stderr.transform(const Utf8Decoder(allowMalformed: true)).listen((e) {
+        if (mounted && identical(_serialProc, proc)) {
+          setState(() => _usbError = e.trim());
+        }
+      });
+
+      proc.exitCode.then((code) {
+        if (mounted && identical(_serialProc, proc)) {
+          setState(() {
+            _serialProc = null;
+            _usbError ??= 'Serial port closed (exit $code). Was the USB cable unplugged?';
+          });
+        }
+      });
+    } catch (e) {
+      var msg = '$e'.replaceFirst('Exception: ', '');
+      if (msg.contains('Permission denied')) {
+        msg += '\nFix: run  sudo usermod -aG dialout \$USER  then log out and back in.';
+      }
+      if (mounted) setState(() => _usbError = msg);
+    } finally {
+      if (mounted) setState(() => _usbBusy = false);
+    }
+  }
+
+  Future<void> _closeUsb() async {
+    final proc = _serialProc;
+    _serialProc = null;
+    await _serialSub?.cancel();
+    _serialSub = null;
+    proc?.kill();
+  }
+
+  Future<void> _disconnectUsb() async {
+    await _closeUsb();
+    if (mounted) setState(() => _lastPacket = null);
   }
 
   // -------------------------------------------------------------- COLUMNS
@@ -631,8 +763,8 @@ class _WizardScreenState extends State<WizardScreen> {
   Widget _pageArea() {
     final title = _page == 0 ? 'Connect to the ESP32' : 'Sensors & recording';
     final subtitle = _page == 0
-        ? 'Join the ESP32 Wi-Fi network. Next unlocks once data is arriving.'
-        : 'Pick the columns you want in the file, then record.';
+        ? 'Choose how to receive data. Next unlocks once data is arriving.'
+        : 'Source: $_sourceLabel. Pick the columns you want in the file, then record.';
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
       child: Column(
@@ -682,26 +814,58 @@ class _WizardScreenState extends State<WizardScreen> {
 
   // ------------------------------------------------------------ PAGE 1
   Widget _connectPage() {
+    final isWifi = _source == DataSource.wifi;
     final connected = _isConnected;
-    final hasError = _bindError != null;
+    final error = isWifi ? _bindError : _usbError;
+    final hasError = error != null;
     final color = connected ? Colors.greenAccent : (hasError ? Colors.redAccent : Colors.orangeAccent);
-    final title = connected
-        ? 'Connected to the ESP32'
-        : (hasError ? 'Could not open UDP port $_port' : 'Waiting for the ESP32...');
-    final detail = connected
-        ? 'Receiving data on UDP port $_port. Press Next to continue.'
-        : 'No data received yet on UDP port $_port.';
+
+    String title;
+    String detail;
+    if (connected) {
+      title = 'Connected to the ESP32';
+      detail = isWifi
+          ? 'Receiving data over Wi-Fi on UDP port $_port. Press Next to continue.'
+          : 'Receiving data over USB ($_selectedPort). Press Next to continue.';
+    } else if (hasError) {
+      title = isWifi ? 'Could not open UDP port $_port' : 'USB connection problem';
+      detail = isWifi ? 'Something else may be using the port.' : 'See the message below.';
+    } else if (isWifi) {
+      title = 'Waiting for the ESP32...';
+      detail = 'No data received yet on UDP port $_port.';
+    } else if (_serialProc == null) {
+      title = 'Not connected';
+      detail = 'Pick the serial port below and press Connect.';
+    } else {
+      title = 'Waiting for data from USB...';
+      detail = 'The port is open but no data has arrived yet.';
+    }
     final age = _lastPacket == null ? null : DateTime.now().difference(_lastPacket!);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        const Text('Data source', style: TextStyle(fontWeight: FontWeight.bold)),
+        const SizedBox(height: 8),
+        SegmentedButton<DataSource>(
+          segments: const [
+            ButtonSegment(value: DataSource.wifi, icon: Icon(Icons.wifi), label: Text('Wi-Fi')),
+            ButtonSegment(value: DataSource.usb, icon: Icon(Icons.usb), label: Text('USB cable')),
+          ],
+          selected: {_source},
+          onSelectionChanged: _isRecording ? null : (sel) => _setSource(sel.first),
+        ),
+        const SizedBox(height: 16),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(20),
             child: Row(
               children: [
-                Icon(connected ? Icons.wifi : Icons.wifi_off, size: 48, color: color),
+                Icon(
+                  connected ? (isWifi ? Icons.wifi : Icons.usb) : (isWifi ? Icons.wifi_off : Icons.usb_off),
+                  size: 48,
+                  color: color,
+                ),
                 const SizedBox(width: 16),
                 Expanded(
                   child: Column(
@@ -726,6 +890,7 @@ class _WizardScreenState extends State<WizardScreen> {
           ),
         ),
         const SizedBox(height: 12),
+        if (!isWifi) _usbPanel(),
         if (hasError)
           Card(
             child: Padding(
@@ -733,18 +898,20 @@ class _WizardScreenState extends State<WizardScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(_bindError!, style: const TextStyle(color: Colors.redAccent)),
-                  const SizedBox(height: 8),
-                  ElevatedButton.icon(
-                    onPressed: _bindSocket,
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('Retry'),
-                  ),
+                  Text(error, style: const TextStyle(color: Colors.redAccent)),
+                  if (isWifi) ...[
+                    const SizedBox(height: 8),
+                    ElevatedButton.icon(
+                      onPressed: _bindSocket,
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('Retry'),
+                    ),
+                  ],
                 ],
               ),
             ),
           ),
-        if (!connected)
+        if (isWifi && !connected)
           const Card(
             child: Padding(
               padding: EdgeInsets.all(16),
@@ -761,6 +928,60 @@ class _WizardScreenState extends State<WizardScreen> {
             ),
           ),
       ],
+    );
+  }
+
+  Widget _usbPanel() {
+    final open = _serialProc != null;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Serial port', style: TextStyle(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                SizedBox(
+                  width: 280,
+                  child: _ports.isEmpty
+                      ? const Text(
+                          'No /dev/ttyUSB* or /dev/ttyACM* found. Plug in the ESP32, then press refresh.',
+                          style: TextStyle(color: Colors.grey),
+                        )
+                      : DropdownButton<String>(
+                          isExpanded: true,
+                          value: _selectedPort,
+                          items: _ports.map((p) => DropdownMenuItem<String>(value: p, child: Text(p))).toList(),
+                          onChanged: open ? null : (p) => setState(() => _selectedPort = p),
+                        ),
+                ),
+                IconButton(
+                  tooltip: 'Refresh ports',
+                  icon: const Icon(Icons.refresh),
+                  onPressed: open ? null : _refreshPorts,
+                ),
+                ElevatedButton.icon(
+                  onPressed: (_usbBusy || _isRecording)
+                      ? null
+                      : (open ? _disconnectUsb : (_selectedPort == null ? null : _connectUsb)),
+                  icon: Icon(open ? Icons.link_off : Icons.usb),
+                  label: Text(open ? 'Disconnect' : 'Connect'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Baud rate 115200 (matches the firmware). Opening the port may reboot the ESP32.',
+              style: TextStyle(color: Colors.grey, fontSize: 12),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -893,18 +1114,23 @@ class _WizardScreenState extends State<WizardScreen> {
 
   Widget _recordBar() {
     final canExport = !_isRecording && _rows.isNotEmpty;
-    final canRecord = _isRecording || (_isConnected && _columns.isNotEmpty);
+    // Needs at least one column (from ANY sensor) and data seen at least once.
+    // A short dropout no longer greys the button out.
+    final canRecord = _isRecording || (_lastPacket != null && _columns.isNotEmpty);
 
     String hint;
     Color hintColor = Colors.grey;
     if (_isRecording && !_isConnected) {
-      hint = 'No data from the ESP32: rows are being recorded blank.';
-      hintColor = Colors.orangeAccent;
-    } else if (!_isRecording && !_isConnected) {
-      hint = 'Waiting for ESP32 data. Go back and check the connection.';
+      hint = 'No data from the ESP32 right now: rows are recorded blank until it returns.';
       hintColor = Colors.orangeAccent;
     } else if (!_isRecording && _columns.isEmpty) {
-      hint = 'Add at least one column to enable recording.';
+      hint = 'Add at least one column (any sensor) to enable recording.';
+    } else if (!_isRecording && _lastPacket == null) {
+      hint = 'No ESP32 data yet. Go back and check the connection.';
+      hintColor = Colors.orangeAccent;
+    } else if (!_isRecording && !_isConnected) {
+      hint = 'The ESP32 stopped sending. You can still record; rows stay blank until data returns.';
+      hintColor = Colors.orangeAccent;
     } else {
       hint = '${_rows.length} rows recorded';
     }
