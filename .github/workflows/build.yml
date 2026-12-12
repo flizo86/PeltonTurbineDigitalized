@@ -1,21 +1,32 @@
 name: Build desktop
 on:
-  workflow_dispatch:      # adds a manual "Run workflow" button
+  workflow_dispatch:
   push:
     tags: ['v*']
 jobs:
   windows:
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: pelton_turbine_flutter
     steps:
       - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-      - run: flutter pub get
-      - run: flutter build windows --release
+
+      - name: Install Flutter (via git, no unzip needed)
+        shell: pwsh
+        run: |
+          git config --global --add safe.directory "*"
+          git clone https://github.com/flutter/flutter.git --depth 1 -b stable "$env:RUNNER_TEMP\flutter"
+          "$env:RUNNER_TEMP\flutter\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Flutter version
+        run: flutter --version
+
+      - name: Get packages
+        working-directory: pelton_turbine_flutter
+        run: flutter pub get
+
+      - name: Build Windows
+        working-directory: pelton_turbine_flutter
+        run: flutter build windows --release
+
       - uses: actions/upload-artifact@v4
         with:
           name: pelton-windows
