@@ -32,7 +32,7 @@ jobs:
           name: pelton-windows
           path: pelton_turbine_flutter/build/windows/x64/runner/Release
 
-    linux-appimage:
+  linux-appimage:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
