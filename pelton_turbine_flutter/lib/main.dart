@@ -10,199 +10,386 @@ void main() {
   runApp(const PeltonDashboardApp());
 }
 
+// ======================================================================
+//  SENSOR / UNIT DEFINITIONS
+//  The ESP32 always sends base units: L/min, m/s, RPM, Nm.
+//  Every unit below says which base quantity it uses and how to convert.
+// ======================================================================
+class UnitDef {
+  final String label; // shown in the dropdown and in the file header
+  final String quantity; // key in the live data map
+  final String qName; // human name of the quantity
+  final double factor; // value_in_unit = base_value * factor
+  const UnitDef(this.label, this.quantity, this.qName, this.factor);
+}
+
+class SensorDef {
+  final String id;
+  final String title;
+  final String subtitle;
+  final String? note;
+  final IconData icon;
+  final List<UnitDef> units;
+  const SensorDef({
+    required this.id,
+    required this.title,
+    required this.subtitle,
+    required this.icon,
+    required this.units,
+    this.note,
+  });
+}
+
+const SensorDef kFlowSensor = SensorDef(
+  id: 'flow',
+  title: 'FS400A G1" Flowmeter',
+  subtitle: 'Hall-effect water flow sensor',
+  icon: Icons.water_drop,
+  units: [
+    UnitDef('L/min', 'flow_rate', 'Flow rate', 1.0),
+    UnitDef('L/s', 'flow_rate', 'Flow rate', 1 / 60),
+    UnitDef('m³/h', 'flow_rate', 'Flow rate', 0.06),
+    UnitDef('m³/s', 'flow_rate', 'Flow rate', 1 / 60000),
+    UnitDef('GPM', 'flow_rate', 'Flow rate', 0.264172),
+    UnitDef('m/s', 'velocity', 'Flow velocity', 1.0),
+    UnitDef('cm/s', 'velocity', 'Flow velocity', 100.0),
+    UnitDef('ft/s', 'velocity', 'Flow velocity', 3.28084),
+  ],
+);
+
+const SensorDef kRpmSensor = SensorDef(
+  id: 'rpm',
+  title: 'TCRT5000 Shaft Speed',
+  subtitle: 'Reflective IR sensor',
+  note: 'Not wired yet: shows 0 until the ESP32 firmware sends shaft_rpm.',
+  icon: Icons.autorenew,
+  units: [
+    UnitDef('RPM', 'rpm', 'Shaft speed', 1.0),
+    UnitDef('rev/s', 'rpm', 'Shaft speed', 1 / 60),
+    UnitDef('rad/s', 'rpm', 'Shaft speed', 0.10471975512),
+  ],
+);
+
+const SensorDef kTorqueSensor = SensorDef(
+  id: 'torque',
+  title: 'Torque Meter',
+  subtitle: 'Shaft torque',
+  note: 'Not wired yet: shows 0 until the ESP32 firmware sends torque_nm.',
+  icon: Icons.bolt,
+  units: [
+    UnitDef('Nm', 'torque', 'Torque', 1.0),
+    UnitDef('N·cm', 'torque', 'Torque', 100.0),
+    UnitDef('N·mm', 'torque', 'Torque', 1000.0),
+    UnitDef('kgf·cm', 'torque', 'Torque', 10.19716),
+    UnitDef('lbf·in', 'torque', 'Torque', 8.850746),
+  ],
+);
+
+const List<SensorDef> kSensors = [kFlowSensor, kRpmSensor, kTorqueSensor];
+
+// One column the user adds: a name + a unit, tied to one sensor.
+class LogColumn {
+  final SensorDef sensor;
+  final TextEditingController name = TextEditingController();
+  UnitDef unit;
+  LogColumn(this.sensor) : unit = sensor.units.first;
+
+  String get header {
+    final n = name.text.trim();
+    return '${n.isEmpty ? unit.qName : n} (${unit.label})';
+  }
+}
+
+class LogRow {
+  final String timestamp;
+  final double elapsed; // seconds since recording started
+  final List<double?> values; // null = no data from the ESP32 at that moment
+  LogRow(this.timestamp, this.elapsed, this.values);
+}
+
+// ======================================================================
+//  APP
+// ======================================================================
 class PeltonDashboardApp extends StatelessWidget {
   const PeltonDashboardApp({super.key});
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Pelton Turbine Rig Dashboard',
+      title: 'Pelton Turbine Rig Wizard',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: const Color(0xFF121212),
-        cardTheme: const CardThemeData(
-          color: Color(0xFF1E1E1E),
-        ),
+        cardTheme: const CardThemeData(color: Color(0xFF1E1E1E)),
       ),
-      home: const DashboardScreen(),
+      home: const WizardScreen(),
     );
   }
 }
 
-class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key});
+class WizardScreen extends StatefulWidget {
+  const WizardScreen({super.key});
 
   @override
-  State<DashboardScreen> createState() => _DashboardScreenState();
+  State<WizardScreen> createState() => _WizardScreenState();
 }
 
-class _DashboardScreenState extends State<DashboardScreen> {
-  bool _isConnected = false;
+class _WizardScreenState extends State<WizardScreen> {
+  static const int _port = 5001;
+  static const Duration _staleAfter = Duration(seconds: 3);
+  static const Color _sidebarColor = Color(0xFF0F4C81);
+  static const Map<int, String> _intervals = {
+    250: '0.25 s  (4 Hz)',
+    500: '0.5 s  (2 Hz)',
+    1000: '1 s  (1 Hz)',
+    2000: '2 s  (0.5 Hz)',
+    5000: '5 s  (0.2 Hz)',
+  };
+
+  int _page = 0; // 0 = connect, 1 = sensors & record
+
+  // --- live data / connection ---
   RawDatagramSocket? _udpSocket;
+  String? _bindError;
+  DateTime? _lastPacket;
+  final Map<String, double> _live = {
+    'flow_rate': 0.0,
+    'velocity': 0.0,
+    'rpm': 0.0,
+    'torque': 0.0,
+  };
 
-  // Live fields matching the ESP32 data packet profile
-  double _rpm = 0.0;
-  double _flowRate = 0.0;
-  double _velocity = 0.0;
-  double _torque = 0.0;
-
-  final int _port = 5001;
-
-  // --- RECORDING ENGINE STATES ---
+  // --- columns & recording ---
+  final List<LogColumn> _columns = [];
   bool _isRecording = false;
-  final List<Map<String, dynamic>> _sessionCache = [];
-  Timer? _recordTimer;
-  DateTime? _firstSampleTime;
+  int _intervalMs = 1000;
+  Timer? _uiTimer;
+  Timer? _sampleTimer;
+  final Stopwatch _stopwatch = Stopwatch();
+  DateTime? _recordStart;
+  List<String> _recordedHeaders = [];
+  final List<LogRow> _rows = [];
 
-  static const List<String> _headers = [
-    'Timestamp',
-    'Elapsed (s)',
-    'Flow Rate (L/min)',
-    'Flow Velocity (m/s)',
-    'Torque (Nm)',
-    'Shaft Speed (RPM)',
-  ];
+  bool get _isConnected =>
+      _lastPacket != null && DateTime.now().difference(_lastPacket!) < _staleAfter;
 
-  // ---------------------------------------------------------------- UDP
-  void _toggleConnection() async {
-    if (!_isConnected) {
-      try {
-        _udpSocket = await RawDatagramSocket.bind(
-          InternetAddress.anyIPv4,
-          _port,
-          reuseAddress: true,
-        );
-        _udpSocket!.listen((RawSocketEvent event) {
-          if (event == RawSocketEvent.read) {
-            final datagram = _udpSocket?.receive();
-            if (datagram != null) {
-              _parseSensorJson(utf8.decode(datagram.data));
-            }
+  @override
+  void initState() {
+    super.initState();
+    _bindSocket();
+    // Refreshes the connection status and the record timer twice a second.
+    _uiTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _uiTimer?.cancel();
+    _sampleTimer?.cancel();
+    _udpSocket?.close();
+    for (final c in _columns) {
+      c.name.dispose();
+    }
+    super.dispose();
+  }
+
+  // ------------------------------------------------------------------ UDP
+  Future<void> _bindSocket() async {
+    _udpSocket?.close();
+    try {
+      final socket = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        _port,
+        reuseAddress: true,
+      );
+      socket.listen((RawSocketEvent event) {
+        if (event == RawSocketEvent.read) {
+          Datagram? d = socket.receive();
+          while (d != null) {
+            _parseSensorJson(utf8.decode(d.data, allowMalformed: true));
+            d = socket.receive();
           }
-        });
-        setState(() => _isConnected = true);
-      } catch (e) {
-        debugPrint('UDP bind failed: $e');
-        _disconnect();
-      }
-    } else {
-      _disconnect();
+        }
+      });
+      _udpSocket = socket;
+      if (mounted) setState(() => _bindError = null);
+    } catch (e) {
+      debugPrint('UDP bind failed: $e');
+      if (mounted) setState(() => _bindError = '$e');
     }
   }
 
   void _parseSensorJson(String rawData) {
-    try {
-      final cleanText = rawData.trim();
-
-      final flowMatch = RegExp(r'"flow_rate_lmin":\s*([0-9.]+)').firstMatch(cleanText);
-      final velocityMatch = RegExp(r'"flow_velocity_ms":\s*([0-9.]+)').firstMatch(cleanText);
-      final torqueMatch = RegExp(r'"torque_nm":\s*([0-9.]+)').firstMatch(cleanText);
-      final rpmMatch = RegExp(r'"shaft_rpm":\s*([0-9.]+)').firstMatch(cleanText);
-
-      // Only updates the live readouts. Logging is handled by its own timer.
-      setState(() {
-        if (flowMatch != null) _flowRate = double.tryParse(flowMatch.group(1)!) ?? 0.0;
-        if (velocityMatch != null) _velocity = double.tryParse(velocityMatch.group(1)!) ?? 0.0;
-        if (torqueMatch != null) _torque = double.tryParse(torqueMatch.group(1)!) ?? 0.0;
-        if (rpmMatch != null) _rpm = double.tryParse(rpmMatch.group(1)!) ?? 0.0;
-      });
-    } catch (e) {
-      // Prevent UI crash on incomplete frames
+    double? grab(String key) {
+      final m = RegExp('"$key":\\s*(-?[0-9.]+)').firstMatch(rawData);
+      return m == null ? null : double.tryParse(m.group(1)!);
     }
-  }
 
-  // ---------------------------------------------------------- RECORDING
-  // A fixed 1 s timer samples the latest values, so every row is exactly
-  // one second apart no matter when the Wi-Fi packets arrive.
-  void _toggleRecording() {
-    if (_isRecording) {
-      _stopRecording();
-    } else {
-      _startRecording();
-    }
-  }
-
-  void _startRecording() {
-    setState(() => _isRecording = true);
-    _takeSample(); // first row immediately
-    _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) => _takeSample());
-  }
-
-  void _stopRecording() {
-    _recordTimer?.cancel();
-    _recordTimer = null;
-    if (mounted) setState(() => _isRecording = false);
-  }
-
-  void _takeSample() {
-    final now = DateTime.now();
-    _firstSampleTime ??= DateTime(now.year, now.month, now.day, now.hour, now.minute, now.second);
-    final n = _sessionCache.length; // row index = whole seconds since the first row
-    final t = _firstSampleTime!.add(Duration(seconds: n));
+    final flow = grab('flow_rate_lmin');
+    final vel = grab('flow_velocity_ms');
+    final tq = grab('torque_nm');
+    final rpm = grab('shaft_rpm');
+    if (!mounted) return;
     setState(() {
-      _sessionCache.add({
-        'timestamp': _fmt(t),
-        'elapsed': n,
-        'flow_rate': _flowRate,
-        'velocity': _velocity,
-        'torque': _torque,
-        'rpm': _rpm,
-      });
+      _lastPacket = DateTime.now();
+      if (flow != null) _live['flow_rate'] = flow;
+      if (vel != null) _live['velocity'] = vel;
+      if (tq != null) _live['torque'] = tq;
+      if (rpm != null) _live['rpm'] = rpm;
     });
   }
 
-  void _clearCache() {
+  // -------------------------------------------------------------- COLUMNS
+  void _addColumn(SensorDef sensor) {
+    setState(() => _columns.add(LogColumn(sensor)));
+  }
+
+  void _removeColumn(LogColumn c) {
+    setState(() => _columns.remove(c));
+    c.name.dispose();
+  }
+
+  double _liveValue(LogColumn c) => (_live[c.unit.quantity] ?? 0.0) * c.unit.factor;
+
+  // ------------------------------------------------------------ RECORDING
+  Future<void> _toggleRecording() async {
+    if (_isRecording) {
+      _stopRecording();
+    } else {
+      await _startRecording();
+    }
+  }
+
+  Future<void> _startRecording() async {
+    if (_rows.isNotEmpty) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Discard previous recording?'),
+          content: Text('${_rows.length} rows are still in memory. Starting a new recording will replace them.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Discard & record')),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    final now = DateTime.now();
     setState(() {
-      _sessionCache.clear();
-      _firstSampleTime = null;
+      _rows.clear();
+      _recordedHeaders = _columns.map((c) => c.header).toList();
+      _recordStart = DateTime(now.year, now.month, now.day, now.hour, now.minute, now.second);
+      _isRecording = true;
+    });
+    _stopwatch
+      ..reset()
+      ..start();
+    _takeSample();
+    _sampleTimer = Timer.periodic(Duration(milliseconds: _intervalMs), (_) => _takeSample());
+  }
+
+  void _stopRecording() {
+    _sampleTimer?.cancel();
+    _sampleTimer = null;
+    _stopwatch.stop();
+    setState(() => _isRecording = false);
+  }
+
+  void _takeSample() {
+    final n = _rows.length;
+    final t = _recordStart!.add(Duration(milliseconds: n * _intervalMs));
+    final connected = _isConnected;
+    final values = _columns
+        .map<double?>((c) => connected ? double.parse(_liveValue(c).toStringAsPrecision(6)) : null)
+        .toList();
+    setState(() {
+      _rows.add(LogRow(_fmtTime(t), n * _intervalMs / 1000.0, values));
+    });
+  }
+
+  void _clearRows() {
+    setState(() {
+      _rows.clear();
+      _stopwatch.reset();
     });
   }
 
   String _p2(int v) => v.toString().padLeft(2, '0');
 
-  String _fmt(DateTime d) =>
-      '${d.year}-${_p2(d.month)}-${_p2(d.day)} ${_p2(d.hour)}:${_p2(d.minute)}:${_p2(d.second)}';
+  String _fmtTime(DateTime d) {
+    final base = '${d.year}-${_p2(d.month)}-${_p2(d.day)} ${_p2(d.hour)}:${_p2(d.minute)}:${_p2(d.second)}';
+    return _intervalMs % 1000 == 0 ? base : '$base.${d.millisecond.toString().padLeft(3, '0')}';
+  }
 
-  // ------------------------------------------------------------- EXPORT
+  String _fmtDur(Duration d) {
+    final h = d.inHours;
+    final m = d.inMinutes.remainder(60);
+    final s = d.inSeconds.remainder(60);
+    return '${_p2(h)}:${_p2(m)}:${_p2(s)}';
+  }
+
+  // --------------------------------------------------------------- EXPORT
+  List<String> get _allHeaders => ['Timestamp', 'Elapsed (s)', ..._recordedHeaders];
+
+  String _csvField(String s) =>
+      (s.contains(',') || s.contains('"') || s.contains('\n')) ? '"${s.replaceAll('"', '""')}"' : s;
+
+  String _xmlEscape(String s) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+  String _colLetter(int index) {
+    var i = index + 1;
+    var s = '';
+    while (i > 0) {
+      final r = (i - 1) % 26;
+      s = String.fromCharCode(65 + r) + s;
+      i = (i - 1) ~/ 26;
+    }
+    return s;
+  }
+
   Uint8List _buildCsv() {
-    final sb = StringBuffer();
-    sb.writeln(_headers.join(','));
-    for (final r in _sessionCache) {
-      sb.writeln('${r['timestamp']},${r['elapsed']},${r['flow_rate']},'
-          '${r['velocity']},${r['torque']},${r['rpm']}');
+    final sb = StringBuffer()..writeln(_allHeaders.map(_csvField).join(','));
+    for (final r in _rows) {
+      final cells = <String>[
+        r.timestamp,
+        r.elapsed.toString(),
+        ...r.values.map((v) => v == null ? '' : v.toString()),
+      ];
+      sb.writeln(cells.map(_csvField).join(','));
     }
     return Uint8List.fromList(utf8.encode(sb.toString()));
   }
 
   Uint8List _buildXlsx() {
-    // Hand-built .xlsx (a zip of XML files), so no extra package is needed.
-    const cols = ['A', 'B', 'C', 'D', 'E', 'F'];
     String sCell(String ref, String v, [int style = 0]) =>
         '<c r="$ref" t="inlineStr" s="$style"><is><t>${_xmlEscape(v)}</t></is></c>';
     String nCell(String ref, num v) => '<c r="$ref"><v>$v</v></c>';
 
+    final headers = _allHeaders;
     final rows = StringBuffer('<row r="1">');
-    for (var i = 0; i < _headers.length; i++) {
-      rows.write(sCell('${cols[i]}1', _headers[i], 1)); // style 1 = bold
+    for (var i = 0; i < headers.length; i++) {
+      rows.write(sCell('${_colLetter(i)}1', headers[i], 1)); // style 1 = bold
     }
     rows.write('</row>');
-    for (var i = 0; i < _sessionCache.length; i++) {
-      final r = _sessionCache[i];
+    for (var i = 0; i < _rows.length; i++) {
+      final r = _rows[i];
       final n = i + 2;
-      rows.write('<row r="$n">'
-          '${sCell('A$n', r['timestamp'] as String)}'
-          '${nCell('B$n', r['elapsed'] as int)}'
-          '${nCell('C$n', r['flow_rate'] as double)}'
-          '${nCell('D$n', r['velocity'] as double)}'
-          '${nCell('E$n', r['torque'] as double)}'
-          '${nCell('F$n', r['rpm'] as double)}'
-          '</row>');
+      rows.write('<row r="$n">');
+      rows.write(sCell('A$n', r.timestamp));
+      rows.write(nCell('B$n', r.elapsed));
+      for (var j = 0; j < r.values.length; j++) {
+        final v = r.values[j];
+        if (v != null) rows.write(nCell('${_colLetter(j + 2)}$n', v));
+      }
+      rows.write('</row>');
     }
 
     const xmlHead = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
     final sheetXml = '$xmlHead<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        '<cols><col min="1" max="1" width="22" customWidth="1"/>'
-        '<col min="2" max="6" width="20" customWidth="1"/></cols>'
+        '<cols><col min="1" max="1" width="24" customWidth="1"/>'
+        '<col min="2" max="${headers.length}" width="22" customWidth="1"/></cols>'
         '<sheetData>$rows</sheetData></worksheet>';
 
     const contentTypes = '$xmlHead<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -255,13 +442,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return Uint8List.fromList(zipped);
   }
 
-  String _xmlEscape(String s) => s
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;');
-
   Uint8List _buildOds() {
-    const mime = 'application/vnd.oasis.opendocument.spreadsheet'; // dot, not colon!
+    const mime = 'application/vnd.oasis.opendocument.spreadsheet';
 
     String strCell(String v) =>
         '<table:table-cell office:value-type="string"><text:p>${_xmlEscape(v)}</text:p></table:table-cell>';
@@ -269,16 +451,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
         '<table:table-cell office:value-type="float" office:value="$v"><text:p>$v</text:p></table:table-cell>';
 
     final rows = StringBuffer();
-    rows.write('<table:table-row>${_headers.map(strCell).join()}</table:table-row>');
-    for (final r in _sessionCache) {
-      rows.write('<table:table-row>'
-          '${strCell(r['timestamp'] as String)}'
-          '${numCell(r['elapsed'] as int)}'
-          '${numCell(r['flow_rate'] as double)}'
-          '${numCell(r['velocity'] as double)}'
-          '${numCell(r['torque'] as double)}'
-          '${numCell(r['rpm'] as double)}'
-          '</table:table-row>');
+    rows.write('<table:table-row>${_allHeaders.map(strCell).join()}</table:table-row>');
+    for (final r in _rows) {
+      rows.write('<table:table-row>${strCell(r.timestamp)}${numCell(r.elapsed)}');
+      for (final v in r.values) {
+        rows.write(v == null ? '<table:table-cell/>' : numCell(v));
+      }
+      rows.write('</table:table-row>');
     }
 
     final contentXml = '<?xml version="1.0" encoding="UTF-8"?>'
@@ -298,7 +477,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
         '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
         '</manifest:manifest>';
 
-    // Use real byte lengths (not string lengths); 'mimetype' must be the first entry.
     final mimeBytes = utf8.encode(mime);
     final contentBytes = utf8.encode(contentXml);
     final manifestBytes = utf8.encode(manifestXml);
@@ -314,8 +492,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Future<void> _export(String ext) async {
-    if (_sessionCache.isEmpty) return;
-
+    if (_rows.isEmpty) return;
     try {
       final Uint8List bytes = switch (ext) {
         'xlsx' => _buildXlsx(),
@@ -330,19 +507,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
         allowedExtensions: [ext],
         bytes: bytes,
       );
-
       if (resultUri == null) return; // dialog cancelled
 
       String outputFile = resultUri.path;
-      if (!outputFile.toLowerCase().endsWith('.$ext')) {
-        outputFile += '.$ext';
-      }
-
+      if (!outputFile.toLowerCase().endsWith('.$ext')) outputFile += '.$ext';
       await File(outputFile).writeAsBytes(bytes);
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Saved ${_sessionCache.length} rows to $outputFile'), backgroundColor: Colors.green),
+          SnackBar(content: Text('Saved ${_rows.length} rows to $outputFile'), backgroundColor: Colors.green),
         );
       }
     } catch (e) {
@@ -354,160 +527,299 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
-  // --------------------------------------------------------- LIFECYCLE
-  void _disconnect() {
-    _recordTimer?.cancel();
-    _recordTimer = null;
-    _udpSocket?.close();
-    if (!mounted) return;
-    setState(() {
-      _isConnected = false;
-      _isRecording = false;
-      _rpm = 0.0;
-      _flowRate = 0.0;
-      _velocity = 0.0;
-      _torque = 0.0;
-    });
-  }
-
-  @override
-  void dispose() {
-    _recordTimer?.cancel();
-    _udpSocket?.close();
-    super.dispose();
-  }
-
-  // ---------------------------------------------------------------- UI
+  // ========================================================================
+  //  UI
+  // ========================================================================
   @override
   Widget build(BuildContext context) {
-    final canExport = !_isRecording && _sessionCache.isNotEmpty;
-
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Pelton Turbine Digitalization Dashboard'),
-        backgroundColor: const Color(0xFF1A1A1A),
-        actions: [
-          IconButton(
-            icon: Icon(Icons.refresh, color: _isConnected ? Colors.greenAccent : Colors.grey),
-            onPressed: _isConnected ? null : _toggleConnection,
+      body: LayoutBuilder(
+        builder: (context, constraints) {
+          final wide = constraints.maxWidth >= 760;
+          return Column(
+            children: [
+              Expanded(
+                child: wide
+                    ? Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _sidebar(),
+                          Expanded(child: _pageArea()),
+                        ],
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _topSteps(),
+                          Expanded(child: _pageArea()),
+                        ],
+                      ),
+              ),
+              _bottomBar(),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  // Left blue panel (wide windows), like the wizard in your screenshot.
+  Widget _sidebar() {
+    return Container(
+      width: 210,
+      color: _sidebarColor,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SizedBox(height: 8),
+          const Text(
+            'Pelton Rig\nWizard',
+            style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.white),
+          ),
+          const SizedBox(height: 24),
+          _stepTile(0, 'Connect', Icons.wifi),
+          _stepTile(1, 'Sensors & Record', Icons.sensors),
+        ],
+      ),
+    );
+  }
+
+  // Compact step strip (narrow windows).
+  Widget _topSteps() {
+    return Container(
+      color: _sidebarColor,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      child: Row(
+        children: [
+          Expanded(child: _stepTile(0, 'Connect', Icons.wifi)),
+          Expanded(child: _stepTile(1, 'Sensors & Record', Icons.sensors)),
+        ],
+      ),
+    );
+  }
+
+  Widget _stepTile(int index, String label, IconData icon) {
+    final active = _page == index;
+    final done = _page > index;
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: active ? Colors.white.withValues(alpha: 0.18) : Colors.transparent,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        children: [
+          Icon(done ? Icons.check_circle : icon, size: 20, color: Colors.white),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '${index + 1}. $label',
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: Colors.white,
+                fontWeight: active ? FontWeight.bold : FontWeight.normal,
+              ),
+            ),
           ),
         ],
       ),
-      // Scrollable body: resizing the window can never cause an overflow.
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16.0),
+    );
+  }
+
+  Widget _pageArea() {
+    final title = _page == 0 ? 'Connect to the ESP32' : 'Sensors & recording';
+    final subtitle = _page == 0
+        ? 'Join the ESP32 Wi-Fi network. Next unlocks once data is arriving.'
+        : 'Pick the columns you want in the file, then record.';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.lightBlueAccent),
+          ),
+          const SizedBox(height: 2),
+          Text(subtitle, style: const TextStyle(color: Colors.grey)),
+          const Divider(height: 24),
+          Expanded(
+            child: SingleChildScrollView(
+              child: _page == 0 ? _connectPage() : _sensorsPage(),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _bottomBar() {
+    return Container(
+      color: const Color(0xFF1A1A1A),
+      padding: const EdgeInsets.all(12),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.end,
+        children: [
+          OutlinedButton.icon(
+            onPressed: (_page > 0 && !_isRecording) ? () => setState(() => _page--) : null,
+            icon: const Icon(Icons.chevron_left),
+            label: const Text('Back'),
+          ),
+          const SizedBox(width: 12),
+          ElevatedButton(
+            onPressed: (_page == 0 && _isConnected) ? () => setState(() => _page = 1) : null,
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [Text('Next'), Icon(Icons.chevron_right)],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------ PAGE 1
+  Widget _connectPage() {
+    final connected = _isConnected;
+    final hasError = _bindError != null;
+    final color = connected ? Colors.greenAccent : (hasError ? Colors.redAccent : Colors.orangeAccent);
+    final title = connected
+        ? 'Connected to the ESP32'
+        : (hasError ? 'Could not open UDP port $_port' : 'Waiting for the ESP32...');
+    final detail = connected
+        ? 'Receiving data on UDP port $_port. Press Next to continue.'
+        : 'No data received yet on UDP port $_port.';
+    final age = _lastPacket == null ? null : DateTime.now().difference(_lastPacket!);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Row(
+              children: [
+                Icon(connected ? Icons.wifi : Icons.wifi_off, size: 48, color: color),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(title, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 4),
+                      Text(detail, style: const TextStyle(color: Colors.grey)),
+                      if (age != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Text(
+                            'Last packet: ${(age.inMilliseconds / 1000).toStringAsFixed(1)} s ago',
+                            style: const TextStyle(color: Colors.grey, fontSize: 12),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        if (hasError)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(_bindError!, style: const TextStyle(color: Colors.redAccent)),
+                  const SizedBox(height: 8),
+                  ElevatedButton.icon(
+                    onPressed: _bindSocket,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Retry'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (!connected)
+          const Card(
+            child: Padding(
+              padding: EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('How to connect', style: TextStyle(fontWeight: FontWeight.bold)),
+                  SizedBox(height: 8),
+                  Text('1. Power on the ESP32.'),
+                  Text('2. Join the Wi-Fi network "PeltonTurbineESP32" in your system settings.'),
+                  Text('3. Wait a few seconds. This page detects the data stream automatically.'),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  // ------------------------------------------------------------ PAGE 2
+  Widget _sensorsPage() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final s in kSensors) _sensorSection(s),
+        const SizedBox(height: 4),
+        _recordBar(),
+        const SizedBox(height: 12),
+      ],
+    );
+  }
+
+  Widget _sensorSection(SensorDef s) {
+    final cols = _columns.where((c) => c.sensor.id == s.id).toList();
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Card(
-              child: ListTile(
-                leading: Icon(
-                  Icons.circle,
-                  color: _isConnected ? Colors.greenAccent : Colors.redAccent,
-                ),
-                title: const Text('ESP32 UDP Stream Status'),
-                subtitle: Text(_isConnected
-                    ? 'Listening - Bound to UDP Port $_port'
-                    : 'Disconnected - Connect to "PeltonTurbineESP32" Wi-Fi first'),
-                trailing: ElevatedButton(
-                  onPressed: _toggleConnection,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: _isConnected ? Colors.redAccent.withValues(alpha: 0.2) : null,
-                  ),
-                  child: Text(_isConnected ? 'Disconnect' : 'Connect'),
-                ),
-              ),
-            ),
-            const SizedBox(height: 12),
-
-            // --- DATA RECORDER PANEL (Wrap = buttons flow onto a new line when narrow) ---
-            Card(
-              color: const Color(0xFF161616),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
-                child: Wrap(
-                  spacing: 12,
-                  runSpacing: 10,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Icon(
-                      _isRecording ? Icons.fiber_manual_record : Icons.radio_button_off,
-                      color: _isRecording ? Colors.redAccent : Colors.grey,
-                    ),
-                    Text(
-                      'Data Logger Cache: ${_sessionCache.length} rows recorded',
-                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                    ),
-                    ElevatedButton.icon(
-                      onPressed: _isConnected ? _toggleRecording : null,
-                      icon: Icon(_isRecording ? Icons.stop : Icons.fiber_manual_record),
-                      label: Text(_isRecording ? 'Stop Logging' : 'Start Record'),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: _isRecording ? Colors.red.withValues(alpha: 0.2) : null,
-                      ),
-                    ),
-                    // Format picker: choose the file type, then the save dialog opens.
-                    PopupMenuButton<String>(
-                      enabled: canExport,
-                      tooltip: 'Choose export format',
-                      onSelected: _export,
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(value: 'xlsx', child: Text('Excel Workbook (.xlsx)')),
-                        PopupMenuItem(value: 'ods', child: Text('LibreOffice Spreadsheet (.ods)')),
-                        PopupMenuItem(value: 'csv', child: Text('CSV (.csv)')),
-                      ],
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                        decoration: BoxDecoration(
-                          color: canExport ? Colors.blueGrey.shade700 : Colors.grey.shade800,
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.save_as, color: canExport ? Colors.white : Colors.grey),
-                            const SizedBox(width: 8),
-                            Text(
-                              'Export As...',
-                              style: TextStyle(color: canExport ? Colors.white : Colors.grey),
-                            ),
-                            Icon(Icons.arrow_drop_down, color: canExport ? Colors.white : Colors.grey),
-                          ],
-                        ),
-                      ),
-                    ),
-                    TextButton.icon(
-                      onPressed: _sessionCache.isNotEmpty && !_isRecording ? _clearCache : null,
-                      icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
-                      label: const Text('Clear', style: TextStyle(color: Colors.redAccent)),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 20),
-            const Text(
-              'Real-Time Telemetry Readouts',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 12),
-
-            // Fixed card height + as many columns as fit: no aspect-ratio overflow.
-            GridView(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent: 320,
-                mainAxisExtent: 190,
-                crossAxisSpacing: 16,
-                mainAxisSpacing: 16,
-              ),
+            Row(
               children: [
-                _buildTelemetryCard('Water Flow Rate', _flowRate.toStringAsFixed(2), 'L/min', Icons.water_drop),
-                _buildTelemetryCard('Flow Velocity', _velocity.toStringAsFixed(2), 'm/s', Icons.speed),
-                _buildTelemetryCard('Shaft Speed', _rpm.toStringAsFixed(1), 'RPM', Icons.autorenew),
-                _buildTelemetryCard('Torque Output', _torque.toStringAsFixed(2), 'Nm', Icons.bolt),
+                Icon(s.icon, color: Colors.blueAccent, size: 28),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(s.title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                      Text(s.subtitle, style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                    ],
+                  ),
+                ),
               ],
+            ),
+            if (s.note != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(s.note!, style: const TextStyle(fontSize: 12, color: Colors.orangeAccent)),
+              ),
+            const SizedBox(height: 8),
+            if (cols.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 4),
+                child: Text('No columns yet.', style: TextStyle(color: Colors.grey)),
+              ),
+            for (final c in cols) _columnRow(c),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: _isRecording ? null : () => _addColumn(s),
+                icon: const Icon(Icons.add),
+                label: const Text('Add Column'),
+              ),
             ),
           ],
         ),
@@ -515,37 +827,170 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Widget _buildTelemetryCard(String title, String value, String unit, IconData icon) {
-    return Card(
-      elevation: 4,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, size: 40, color: Colors.blueAccent),
-            const SizedBox(height: 12),
-            Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 16, color: Colors.grey),
-            ),
-            const SizedBox(height: 8),
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.baseline,
-                textBaseline: TextBaseline.alphabetic,
-                children: [
-                  Text(value, style: const TextStyle(fontSize: 32, fontWeight: FontWeight.bold)),
-                  const SizedBox(width: 4),
-                  Text(unit, style: const TextStyle(fontSize: 16, color: Colors.grey)),
-                ],
+  Widget _columnRow(LogColumn c) {
+    final units = c.sensor.units;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Wrap(
+        spacing: 12,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          SizedBox(
+            width: 240,
+            child: TextField(
+              controller: c.name,
+              enabled: !_isRecording,
+              decoration: InputDecoration(
+                isDense: true,
+                border: const OutlineInputBorder(),
+                labelText: 'Column name',
+                hintText: c.unit.qName,
               ),
             ),
+          ),
+          SizedBox(
+            width: 200,
+            child: DropdownButton<UnitDef>(
+              isExpanded: true,
+              value: c.unit,
+              items: units
+                  .map((u) => DropdownMenuItem<UnitDef>(
+                        value: u,
+                        child: Text('${u.label}  (${u.qName.toLowerCase()})'),
+                      ))
+                  .toList(),
+              selectedItemBuilder: (_) => units
+                  .map((u) => Align(alignment: Alignment.centerLeft, child: Text(u.label)))
+                  .toList(),
+              onChanged: _isRecording
+                  ? null
+                  : (u) {
+                      if (u != null) setState(() => c.unit = u);
+                    },
+            ),
+          ),
+          SizedBox(
+            width: 120,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Text(
+                '${_isConnected ? _liveValue(c).toStringAsPrecision(4) : '--'} ${c.unit.label}',
+                style: const TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Remove column',
+            icon: const Icon(Icons.close),
+            onPressed: _isRecording ? null : () => _removeColumn(c),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _recordBar() {
+    final canExport = !_isRecording && _rows.isNotEmpty;
+    final canRecord = _isRecording || (_isConnected && _columns.isNotEmpty);
+
+    String hint;
+    Color hintColor = Colors.grey;
+    if (_isRecording && !_isConnected) {
+      hint = 'No data from the ESP32: rows are being recorded blank.';
+      hintColor = Colors.orangeAccent;
+    } else if (!_isRecording && !_isConnected) {
+      hint = 'Waiting for ESP32 data. Go back and check the connection.';
+      hintColor = Colors.orangeAccent;
+    } else if (!_isRecording && _columns.isEmpty) {
+      hint = 'Add at least one column to enable recording.';
+    } else {
+      hint = '${_rows.length} rows recorded';
+    }
+
+    return Card(
+      color: const Color(0xFF161616),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 12,
+              runSpacing: 10,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Text('Sample every'),
+                DropdownButton<int>(
+                  value: _intervalMs,
+                  items: _intervals.entries
+                      .map((e) => DropdownMenuItem<int>(value: e.key, child: Text(e.value)))
+                      .toList(),
+                  onChanged: _isRecording
+                      ? null
+                      : (v) {
+                          if (v != null) setState(() => _intervalMs = v);
+                        },
+                ),
+                ElevatedButton.icon(
+                  onPressed: canRecord ? _toggleRecording : null,
+                  icon: Icon(_isRecording ? Icons.stop : Icons.fiber_manual_record, color: Colors.redAccent),
+                  label: Text(_isRecording ? 'Stop Record' : 'Record'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _isRecording ? Colors.red.withValues(alpha: 0.2) : null,
+                  ),
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.timer, color: _isRecording ? Colors.redAccent : Colors.grey),
+                    const SizedBox(width: 6),
+                    Text(
+                      _fmtDur(_stopwatch.elapsed),
+                      style: const TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.bold,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+                PopupMenuButton<String>(
+                  enabled: canExport,
+                  tooltip: 'Choose export format',
+                  onSelected: _export,
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: 'xlsx', child: Text('Excel Workbook (.xlsx)')),
+                    PopupMenuItem(value: 'ods', child: Text('LibreOffice Spreadsheet (.ods)')),
+                    PopupMenuItem(value: 'csv', child: Text('CSV (.csv)')),
+                  ],
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: canExport ? Colors.blueGrey.shade700 : Colors.grey.shade800,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.save_as, color: canExport ? Colors.white : Colors.grey),
+                        const SizedBox(width: 8),
+                        Text('Export As...', style: TextStyle(color: canExport ? Colors.white : Colors.grey)),
+                        Icon(Icons.arrow_drop_down, color: canExport ? Colors.white : Colors.grey),
+                      ],
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: (_rows.isNotEmpty && !_isRecording) ? _clearRows : null,
+                  icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
+                  label: const Text('Clear', style: TextStyle(color: Colors.redAccent)),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(hint, style: TextStyle(color: hintColor)),
           ],
         ),
       ),
