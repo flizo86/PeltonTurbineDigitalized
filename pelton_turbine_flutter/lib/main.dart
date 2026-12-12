@@ -131,12 +131,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
       allowedExtensions: ['csv'],
     );
 
-    if (outputFile == null) return; // User canceled out of the file picker dialog box
+    if (outputFile == null) return; 
 
     try {
-      final file = File(outputFile);
+      // Extract the path from the result safely
+      final filePath = outputFile is Uri ? outputFile.path : outputFile.toString();
+      final file = File(filePath);
       await file.writeAsString(csvBuffer.toString());
-
+      
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
