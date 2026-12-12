@@ -47,22 +47,22 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void _toggleConnection() async {
     if (!_isConnected) {
       try {
-        // Open UDP broadcast gateway listener
-        _udpSocket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, _port);
-        _udpSocket?.listen((RawSocketEvent event) {
+        _udpSocket = await RawDatagramSocket.bind(
+          InternetAddress.anyIPv4,
+          _port,
+          reuseAddress: true,
+        );
+        _udpSocket!.listen((RawSocketEvent event) {
           if (event == RawSocketEvent.read) {
             final datagram = _udpSocket?.receive();
             if (datagram != null) {
-              final rawMessage = utf8.decode(datagram.data);
-              _parseSensorJson(rawMessage);
+              _parseSensorJson(utf8.decode(datagram.data));
             }
           }
         });
-
-        setState(() {
-          _isConnected = true;
-        });
+        setState(() => _isConnected = true);
       } catch (e) {
+        debugPrint('UDP bind failed: $e');   // don't swallow errors
         _disconnect();
       }
     } else {
@@ -72,38 +72,31 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   void _parseSensorJson(String rawData) {
     try {
-      String cleanedJson = rawData.trim();
+      // Clean up whitespace frames
+      final cleanText = rawData.trim();
 
-      // 1. Fix the missing comma between the flow rate and flow velocity lines
-      if (cleanedJson.contains('"flow_rate_lmin"') && !cleanedJson.contains('"flow_rate_lmin":0.00,')) {
-        // Automatically injects the missing comma if it's not there
-        cleanedJson = cleanedJson.replaceAll(
-          '"flow_rate_lmin":0.00\n', 
-          '"flow_rate_lmin":0.00,\n'
-        );
-        // Fallback for cases where it might use a raw carriage return instead of newline
-        cleanedJson = cleanedJson.replaceAll(
-          '"flow_rate_lmin":0.00\r', 
-          '"flow_rate_lmin":0.00,\r'
-        );
-      }
+      // Use a simple, robust regular expression to find numbers next to our sensor keys
+      final flowMatch     = RegExp(r'"flow_rate_lmin":\s*([0-9.]+)').firstMatch(cleanText);
+      final velocityMatch = RegExp(r'"flow_velocity_ms":\s*([0-9.]+)').firstMatch(cleanText);
+      final torqueMatch   = RegExp(r'"torque_nm":\s*([0-9.]+)').firstMatch(cleanText);
+      final rpmMatch      = RegExp(r'"shaft_rpm":\s*([0-9.]+)').firstMatch(cleanText);
 
-      // 2. Fix the trailing comma syntax choice at the very end right before the brace
-      if (cleanedJson.endsWith(',}')) {
-        cleanedJson = cleanedJson.substring(0, cleanedJson.length - 2) + '}';
-      }
-
-      // 3. Decode the fully cleaned and validated JSON map structure
-      final Map<String, dynamic> data = jsonDecode(cleanedJson);
-      
       setState(() {
-        _flowRate = (data['flow_rate_lmin'] as num?)?.toDouble() ?? 0.0;
-        _velocity = (data['flow_velocity_ms'] as num?)?.toDouble() ?? 0.0;
-        _torque = (data['torque_nm'] as num?)?.toDouble() ?? 0.0;
-        _rpm = (data['shaft_rpm'] as num?)?.toDouble() ?? 0.0;
+        if (flowMatch != null) {
+          _flowRate = double.tryParse(flowMatch.group(1)!) ?? 0.0;
+        }
+        if (velocityMatch != null) {
+          _velocity = double.tryParse(velocityMatch.group(1)!) ?? 0.0;
+        }
+        if (torqueMatch != null) {
+          _torque = double.tryParse(torqueMatch.group(1)!) ?? 0.0;
+        }
+        if (rpmMatch != null) {
+          _rpm = double.tryParse(rpmMatch.group(1)!) ?? 0.0;
+        }
       });
     } catch (e) {
-      // Gracefully catches formatting anomalies
+      // Prevent the application interface from crashing over incomplete network frames
     }
   }
 
