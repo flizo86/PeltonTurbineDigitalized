@@ -939,7 +939,7 @@ class _WizardScreenState extends State<WizardScreen> {
                   Text('How to connect', style: TextStyle(fontWeight: FontWeight.bold)),
                   SizedBox(height: 8),
                   Text('1. Power on the ESP32.'),
-                  Text('2. Join the Wi-Fi network "PeltonTurbineESP32" in your system settings.'),
+                  Text('2. Join the Wi-Fi network "Group09" in your system settings.'),
                   Text('3. Wait a few seconds. This page detects the data stream automatically.'),
                 ],
               ),
