@@ -116,7 +116,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void _exportSpreadsheet() async {
     if (_sessionCache.isEmpty) return;
 
-    // Generate spreadsheet layout content string (CSV format)
+    // 1. Build the spreadsheet CSV plain text block
     StringBuffer csvBuffer = StringBuffer();
     csvBuffer.writeln('Timestamp,Flow Rate (L/min),Flow Velocity (m/s),Torque (Nm),Shaft Speed (RPM)');
     
@@ -124,25 +124,23 @@ class _DashboardScreenState extends State<DashboardScreen> {
       csvBuffer.writeln('${row['timestamp']},${row['flow_rate']},${row['velocity']},${row['torque']},${row['rpm']}');
     }
 
-    // Trigger the platform-native Save As prompt window
-    var outputFile = await FilePicker.saveFile(      dialogTitle: 'Export Telemetry Log Spreadsheet',
-      fileName: 'pelton_test_run_${DateTime.now().millisecondsSinceEpoch}.csv',
-      type: FileType.custom,
-      allowedExtensions: ['csv'],
-    );
-
-    if (outputFile == null) return; 
+    // 2. Convert text string into raw Uint8List bytes matching the new package parameters
+    final bytes = utf8.encode(csvBuffer.toString());
 
     try {
-      // Extract the path from the result safely
-      final filePath = outputFile is Uri ? outputFile.path : outputFile.toString();
-      final file = File(filePath);
-      await file.writeAsString(csvBuffer.toString());
-      
-      if (mounted) {
+      // 3. Trigger Save As and write raw data to disk simultaneously
+      final resultUri = await FilePicker.saveFile(
+        dialogTitle: 'Export Telemetry Log Spreadsheet',
+        fileName: 'pelton_test_run_${DateTime.now().millisecondsSinceEpoch}.csv',
+        type: FileType.custom,
+        allowedExtensions: ['csv'],
+        bytes: bytes, // Feeds raw byte stream array parameter directly
+      );
+
+      if (resultUri != null && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Spreadsheet saved successfully: ${file.path}'),
+            content: Text('Spreadsheet saved successfully to: ${resultUri.path}'),
             backgroundColor: Colors.greenAccent.withOpacity(0.2),
           ),
         );
@@ -151,7 +149,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Error writing file: $e'),
+            content: Text('Error exporting spreadsheet: $e'),
             backgroundColor: Colors.redAccent,
           ),
         );
