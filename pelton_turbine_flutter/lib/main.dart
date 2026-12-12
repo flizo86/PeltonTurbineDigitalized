@@ -270,19 +270,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                     ),
                     const Spacer(),
+                    // Replace your old single Export Spreadsheet button with this layout:
                     ElevatedButton.icon(
-                      onPressed: _isConnected ? _toggleRecording : null,
-                      icon: Icon(_isRecording ? Icons.stop : Icons.fiber_manual_record),
-                      label: Text(_isRecording ? 'Stop Logging' : 'Start Record'),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: _isRecording ? Colors.redAccent.withOpacity(0.2) : null,
-                      ),
+                      onPressed: (!_isRecording && _sessionCache.isNotEmpty) ? _exportCSV : null,
+                      icon: const Icon(Icons.save_as),
+                      label: const Text('Export CSV'),
                     ),
                     const SizedBox(width: 12),
                     ElevatedButton.icon(
-                      onPressed: (!_isRecording && _sessionCache.isNotEmpty) ? _exportSpreadsheet : null,
-                      icon: const Icon(Icons.save_as),
-                      label: const Text('Export Spreadsheet'),
+                      onPressed: (!_isRecording && _sessionCache.isNotEmpty) ? _exportODS : null,
+                      icon: const Icon(Icons.insert_drive_file),
+                      label: const Text('Export ODS (Calc)'),
                     ),
                     const SizedBox(width: 12),
                     TextButton.icon(
