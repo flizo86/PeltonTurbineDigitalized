@@ -1,0 +1,22 @@
+name: Build desktop
+on:
+  workflow_dispatch:      # adds a manual "Run workflow" button
+  push:
+    tags: ['v*']
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: pelton_turbine_flutter
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pelton-windows
+          path: pelton_turbine_flutter/build/windows/x64/runner/Release
