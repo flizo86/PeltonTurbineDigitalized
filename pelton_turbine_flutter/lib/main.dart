@@ -75,6 +75,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
+  int _lastLoggedSecond = -1;
+
   void _parseSensorJson(String rawData) {
     try {
       final cleanText = rawData.trim();
@@ -84,16 +86,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
       final torqueMatch   = RegExp(r'"torque_nm":\s*([0-9.]+)').firstMatch(cleanText);
       final rpmMatch      = RegExp(r'"shaft_rpm":\s*([0-9.]+)').firstMatch(cleanText);
 
+      final now = DateTime.now();
+
       setState(() {
         if (flowMatch != null) _flowRate = double.tryParse(flowMatch.group(1)!) ?? 0.0;
         if (velocityMatch != null) _velocity = double.tryParse(velocityMatch.group(1)!) ?? 0.0;
         if (torqueMatch != null) _torque = double.tryParse(torqueMatch.group(1)!) ?? 0.0;
         if (rpmMatch != null) _rpm = double.tryParse(rpmMatch.group(1)!) ?? 0.0;
 
-        // If recording mode is enabled, snapshot the incoming telemetry values
-        if (_isRecording) {
+        // Throttling Layer: Only commit to the cache list if a new second has occurred
+        if (_isRecording && now.second != _lastLoggedSecond) {
+          _lastLoggedSecond = now.second;
           _sessionCache.add({
-            'timestamp': DateTime.now().toIso8601String(),
+            'timestamp': now.toIso8601String(),
             'flow_rate': _flowRate,
             'velocity': _velocity,
             'torque': _torque,
@@ -102,7 +107,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         }
       });
     } catch (e) {
-      // Safely ignore fragments
+      // Prevent UI crash
     }
   }
 
