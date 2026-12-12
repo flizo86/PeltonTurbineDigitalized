@@ -255,6 +255,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ),
                     const Spacer(),
                     // Clean single button layout that opens the system Save As window
+                    // INSERT THIS RECORD BUTTON RIGHT HERE:
+                    ElevatedButton.icon(
+                      onPressed: _isConnected ? _toggleRecording : null,
+                      icon: Icon(_isRecording ? Icons.stop : Icons.fiber_manual_record),
+                      label: Text(_isRecording ? 'Stop Logging' : 'Start Record'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: _isRecording ? Colors.red.WithOpacity(0.2) : null,
+                      ),
+                    ),
+                    const SizedBox(width: 12), // Spacing helper
                     ElevatedButton.icon(
                       onPressed: (!_isRecording && _sessionCache.isNotEmpty) ? _exportSpreadsheet : null,
                       icon: const Icon(Icons.save_as),
