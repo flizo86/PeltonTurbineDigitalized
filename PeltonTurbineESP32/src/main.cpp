@@ -1,94 +1,70 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include "flowmeter.h"
+#include "tachometer.h"
 
-// Hardware Pin Assignment (Matches your exact D33 jumper wire!)
-const int FLOW_SENSOR_PIN = 33;
+constexpr unsigned long INTERVAL_MS = 1000;  // measure & transmit once per second
+constexpr float BORE_AREA = 3.1416e-4f;      // internal pipe cross-section (m^2)
 
-// FS400A G1" Flowmeter Calibration Variables
-volatile unsigned long pulseCount = 0;
-unsigned long lastMillis = 0;
-const unsigned long interval = 1000;   // Process & transmit every 500 milliseconds
-const float BORE_AREA = 3.1416e-4;     // Internal fluid cross-sectional area (m²)
-
-// Wireless Network Settings (Standalone Hotspot Configuration)
+// Wireless network settings (the ESP32 creates its own hotspot)
 const char* ssid = "Group09";
 const char* password = "group9pelton";
 WiFiUDP udp;
-const char* udpAddress = "192.168.4.255"; // Broadcast to all connected devices
+const char* udpAddress = "192.168.4.255";    // broadcast to everything connected
 const int udpPort = 5001;
 
-// Hardware Interrupt Service Routine (ISR) - Fires on every single pulse edge
-void IRAM_ATTR registryPulse() {
-    pulseCount++;
-}
+unsigned long lastMillis = 0;
 
 void setup() {
-    // Initialize standard USB Serial rail for your Ubuntu laptop connection
     Serial.begin(115200);
-    
-    // Configure your safe GPIO33 pin with an internal pullup filter
-    pinMode(FLOW_SENSOR_PIN, INPUT_PULLUP);
-    attachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN), registryPulse, RISING);
 
-    // Boot up the standalone Wi-Fi network node using the integrated PCB antenna
-    Serial.print("Initializing 'Pelton-Turbine-Net' Access Point...");
+    setupFlowmeter();
+    setupTachometer();
+
+    Serial.print("Starting access point...");
     WiFi.softAP(ssid, password);
     IPAddress IP = WiFi.softAPIP();
     Serial.print("Success! AP Gateway IP: ");
     Serial.println(IP);
-    
-    // Start listening on the UDP pipeline channel
+
     udp.begin(udpPort);
     lastMillis = millis();
 }
 
 void loop() {
     unsigned long currentMillis = millis();
-    
-    // Execute a non-blocking calculation check every 500ms window
-    if (currentMillis - lastMillis >= interval) {
+    unsigned long duration = currentMillis - lastMillis;
 
-        // Read the Internal Silicon Die Temperature Sensor
-        float cpuTemperature = temperatureRead(); // Returns precise chip temp in Celsius
+    if (duration >= INTERVAL_MS) {
+        lastMillis = currentMillis;
 
-        // Print the thermal diagnostics to your USB-C Serial Monitor
+        float cpuTemperature = temperatureRead();
         Serial.print(" [SYSTEM CORES] CPU Core Temperature : ");
         Serial.print(cpuTemperature, 2);
         Serial.println(" °C");
-        
-        // Isolate and grab the accumulated pulse counter safely
-        noInterrupts();
-        unsigned long pulses = pulseCount;
-        pulseCount = 0;
-        interrupts();
-        
-        unsigned long duration = currentMillis - lastMillis;
-        lastMillis = currentMillis;
 
-        // FS400A Conversion Formula: Pulse Frequency (Hz) = 4.8 * Q (L/min)
-        float frequency = (float)pulses / ((float)duration / 1000.0);
-        float flowRateLmin = frequency / 4.8;
-        
-        // Continuity Equation Conversion: Velocity (v) = Flow Rate (Q) / Area (A)
-        float flowRateM3s = (flowRateLmin / 60.0) / 1000.0;
-        float velocityMs = (BORE_AREA > 0) ? (flowRateM3s / BORE_AREA) : 0.0;
+        // Each module reads and resets its own counter over the same window.
+        float flowRateLmin = readFlowRateLmin(duration);
+        float shaftRpm = readShaftRpm(duration);
 
-        // Package the live fields into a flat JSON data structure
+        // Continuity equation: velocity = flow rate / area
+        float flowRateM3s = (flowRateLmin / 60.0f) / 1000.0f;
+        float velocityMs = flowRateM3s / BORE_AREA;
+
         String jsonPayload = "{";
         jsonPayload += "\"flow_rate_lmin\":" + String(flowRateLmin, 2) + ",";
         jsonPayload += "\"flow_velocity_ms\":" + String(velocityMs, 2) + ",";
         jsonPayload += "\"torque_nm\":0.00,";
-        jsonPayload += "\"shaft_rpm\":0.0";
+        jsonPayload += "\"shaft_rpm\":" + String(shaftRpm, 1);
         jsonPayload += "}";
 
-        // --- STREAM 1: WIRELESS NETWORK PACKET ---
+        // Stream 1: Wi-Fi
         udp.beginPacket(udpAddress, udpPort);
         udp.print(jsonPayload);
         udp.endPacket();
 
-        // --- STREAM 2: PHYSICAL USB DATA CORD ---
-        // Blasts clean JSON text down your micro-USB cable straight to Ubuntu
+        // Stream 2: USB cable
         Serial.println(jsonPayload);
     }
 }
