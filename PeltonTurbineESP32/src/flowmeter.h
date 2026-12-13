@@ -1,21 +1,12 @@
-#ifndef FLOWMETER_H
-#define FLOWMETER_H
-
+#pragma once
 #include <Arduino.h>
-
-// Plucked directly from your working baseline code
-const int FLOW_SENSOR_PIN = 33;
-extern volatile unsigned long pulseCount;
-
-// Your exact working ISR function
-inline void IRAM_ATTR registryPulse() {
-    pulseCount++;
-}
-
-// Moves initialization tasks out of main setup
-inline void setupFlowmeter() {
-    pinMode(FLOW_SENSOR_PIN, INPUT_PULLUP);
-    attachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN), registryPulse, RISING);
-}
-
-#endif
+ 
+// FS400A G1" flowmeter on GPIO33
+constexpr int FLOW_SENSOR_PIN = 33;
+ 
+void setupFlowmeter();
+ 
+// Returns the flow rate in L/min averaged over the last `durationMs`
+// milliseconds, then resets the pulse counter.
+float readFlowRateLmin(unsigned long durationMs);
+ 
