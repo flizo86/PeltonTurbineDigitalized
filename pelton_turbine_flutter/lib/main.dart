@@ -141,6 +141,8 @@ class WizardScreen extends StatefulWidget {
 class _WizardScreenState extends State<WizardScreen> {
   static const int _port = 5001;
   static const Duration _staleAfter = Duration(seconds: 6);
+  static const Duration _usbStallAfter = Duration(seconds: 5); // open but silent -> retry
+  static const int _usbMaxAttempts = 5;
   static const Color _sidebarColor = Color(0xFF0F4C81);
   static const Map<int, String> _intervals = {
     250: '0.25 s  (4 Hz)',
@@ -165,6 +167,12 @@ class _WizardScreenState extends State<WizardScreen> {
   StreamSubscription<String>? _serialSub;
   String? _usbError;
   bool _usbBusy = false;
+  String? _openPortName;
+  DateTime? _usbOpenedAt;
+  bool _usbAutoReconnect = false; // true after the user pressed Connect
+  int _usbAttempts = 0;
+  DateTime _usbNextTry = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _usbTimer;
   DateTime? _lastPacket;
   final Map<String, double> _live = {
     'flow_rate': 0.0,
@@ -195,11 +203,14 @@ class _WizardScreenState extends State<WizardScreen> {
     _uiTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       if (mounted) setState(() {});
     });
+    // USB watchdog: refreshes the port list, detects unplugging, retries.
+    _usbTimer = Timer.periodic(const Duration(seconds: 1), (_) => _usbTick());
   }
 
   @override
   void dispose() {
     _uiTimer?.cancel();
+    _usbTimer?.cancel();
     _sampleTimer?.cancel();
     _udpSocket?.close();
     _closeUsb();
@@ -255,6 +266,10 @@ class _WizardScreenState extends State<WizardScreen> {
     if (!mounted) return;
     setState(() {
       _lastPacket = DateTime.now();
+      if (_source == DataSource.usb) {
+        _usbAttempts = 0;
+        _usbError = null;
+      }
       if (flow != null) _live['flow_rate'] = flow;
       if (vel != null) _live['velocity'] = vel;
       if (tq != null) _live['torque'] = tq;
@@ -268,6 +283,7 @@ class _WizardScreenState extends State<WizardScreen> {
 
   Future<void> _setSource(DataSource next) async {
     if (next == _source) return;
+    _usbAutoReconnect = false;
     _udpSocket?.close();
     _udpSocket = null;
     await _closeUsb();
@@ -308,30 +324,48 @@ class _WizardScreenState extends State<WizardScreen> {
     }
   }
 
-  Future<void> _connectUsb() async {
+  Future<void> _connectUsb({bool auto = false}) async {
     final name = _selectedPort;
-    if (name == null) return;
-    await _closeUsb();
+    if (name == null || _usbBusy) return;
+    // Set busy before any await so the watchdog can never overlap with us.
     setState(() {
       _usbBusy = true;
-      _usbError = null;
+      if (!auto) {
+        _usbError = null;
+        _usbAttempts = 0;
+        _usbAutoReconnect = true;
+      }
     });
+    await _closeUsb();
+    if (auto) {
+      // Give the OS a moment to release the port before opening it again.
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
     SerialPort? port;
     try {
       port = SerialPort(name);
       if (!port.openReadWrite()) {
         throw Exception('${SerialPort.lastError}');
       }
-      port.config = SerialPortConfig()
+      // DTR/RTS off: on ESP32 boards these two lines are wired to the reset
+      // (EN) and boot (GPIO0) pins, so toggling them can reset the board or
+      // drop it into download mode.
+      final cfg = SerialPortConfig()
         ..baudRate = 115200 // matches Serial.begin(115200) in the firmware
         ..bits = 8
         ..parity = SerialPortParity.none
-        ..stopBits = 1;
+        ..stopBits = 1
+        ..rts = SerialPortRts.off
+        ..dtr = SerialPortDtr.off;
+      port.config = cfg;
+      cfg.dispose();
 
       final reader = SerialPortReader(port);
       final openedPort = port;
       _serialPort = port;
       _serialReader = reader;
+      _openPortName = name;
+      _usbOpenedAt = DateTime.now();
       _serialSub = reader.stream
           .cast<List<int>>()
           .transform(const Utf8Decoder(allowMalformed: true))
@@ -355,14 +389,79 @@ class _WizardScreenState extends State<WizardScreen> {
       } catch (_) {}
       _serialPort = null;
       _serialReader = null;
+      _openPortName = null;
+      _usbOpenedAt = null;
+      _usbNextTry = DateTime.now().add(const Duration(seconds: 2));
       var msg = '$e'.replaceFirst('Exception: ', '');
       msg += '\nTip: close any other program using this port (PlatformIO / Arduino serial monitor).';
       if (Platform.isLinux && msg.toLowerCase().contains('permission')) {
-        msg += '\nOn Linux run  sudo usermod -aG dialout \$USER  then log out and back in.';
+        msg += '\nOn Linux add yourself to the group that owns the port (check with ls -l), then log out and back in.';
+        _usbAutoReconnect = false; // retrying cannot fix a permission problem
       }
       if (mounted) setState(() => _usbError = msg);
     } finally {
       if (mounted) setState(() => _usbBusy = false);
+    }
+  }
+
+  // Runs every second while USB is the selected source.
+  Future<void> _usbTick() async {
+    if (!mounted || _source != DataSource.usb || _usbBusy) return;
+
+    List<String> found;
+    try {
+      found = List<String>.from(SerialPort.availablePorts)..sort();
+    } catch (_) {
+      return;
+    }
+
+    // Keep the port list fresh without pressing refresh.
+    if (found.join(',') != _ports.join(',')) {
+      setState(() {
+        _ports = found;
+        if (_serialPort == null && !found.contains(_selectedPort)) {
+          _selectedPort = found.isEmpty ? null : found.first;
+        }
+      });
+    }
+
+    // 1) Cable pulled while the port was open: release it right away so the
+    //    OS can reuse the same port name (no more USB4, USB5, USB6...).
+    if (_serialPort != null && _openPortName != null && !found.contains(_openPortName)) {
+      await _closeUsb();
+      if (mounted) {
+        setState(() {
+          _lastPacket = null;
+          _usbError = 'USB cable unplugged. Plug it back in and the app reconnects by itself.';
+        });
+      }
+      return;
+    }
+
+    // 2) Port is open but nothing useful arrives (ESP32 stuck in its bootloader,
+    //    or the port was opened at a bad moment): do the "unplug and replug" for you.
+    if (_serialPort != null && _usbOpenedAt != null) {
+      final opened = _usbOpenedAt!;
+      final lastSign = (_lastPacket != null && _lastPacket!.isAfter(opened)) ? _lastPacket! : opened;
+      if (DateTime.now().difference(lastSign) > _usbStallAfter) {
+        if (_usbAttempts < _usbMaxAttempts) {
+          _usbAttempts++;
+          await _connectUsb(auto: true);
+        } else if (_usbError == null && mounted) {
+          setState(() => _usbError = 'The port opens but no data arrives after $_usbMaxAttempts tries. '
+              'Press RST on the ESP32, or try another cable or USB port.');
+        }
+      }
+      return;
+    }
+
+    // 3) Connect / reconnect automatically after the user pressed Connect once.
+    if (_serialPort == null &&
+        _usbAutoReconnect &&
+        _selectedPort != null &&
+        found.contains(_selectedPort) &&
+        DateTime.now().isAfter(_usbNextTry)) {
+      await _connectUsb(auto: true);
     }
   }
 
@@ -373,6 +472,8 @@ class _WizardScreenState extends State<WizardScreen> {
     _serialSub = null;
     _serialReader = null;
     _serialPort = null;
+    _openPortName = null;
+    _usbOpenedAt = null;
     try {
       await sub?.cancel();
       reader?.close();
@@ -386,6 +487,8 @@ class _WizardScreenState extends State<WizardScreen> {
   }
 
   Future<void> _disconnectUsb() async {
+    _usbAutoReconnect = false;
+    _usbAttempts = 0;
     await _closeUsb();
     if (mounted) setState(() => _lastPacket = null);
   }
@@ -856,7 +959,7 @@ class _WizardScreenState extends State<WizardScreen> {
       detail = 'Pick the serial port below and press Connect.';
     } else {
       title = 'Waiting for data from USB...';
-      detail = 'The port is open but no data has arrived yet.';
+      detail = 'The port is open but no data yet (try ${_usbAttempts + 1} of $_usbMaxAttempts). The app retries by itself.';
     }
     final age = _lastPacket == null ? null : DateTime.now().difference(_lastPacket!);
 
@@ -986,7 +1089,7 @@ class _WizardScreenState extends State<WizardScreen> {
                 ElevatedButton.icon(
                   onPressed: (_usbBusy || _isRecording)
                       ? null
-                      : (open ? _disconnectUsb : (_selectedPort == null ? null : _connectUsb)),
+                      : (open ? _disconnectUsb : (_selectedPort == null ? null : () => _connectUsb())),
                   icon: Icon(open ? Icons.link_off : Icons.usb),
                   label: Text(open ? 'Disconnect' : 'Connect'),
                 ),
@@ -994,7 +1097,7 @@ class _WizardScreenState extends State<WizardScreen> {
             ),
             const SizedBox(height: 8),
             const Text(
-              'Baud rate 115200 (matches the firmware). Opening the port may reboot the ESP32. Close the PlatformIO/Arduino serial monitor first, since only one program can use the port.',
+              'Baud rate 115200 (matches the firmware). The port list updates by itself, and after you press Connect the app reconnects if the cable is replugged or the ESP32 stays silent. Close the PlatformIO/Arduino serial monitor first, since only one program can use the port.',
               style: TextStyle(color: Colors.grey, fontSize: 12),
             ),
           ],
