@@ -46,7 +46,8 @@ void loop() {
 
         // Each module reads and resets its own counter over the same window.
         float flowRateLmin = readFlowRateLmin(duration);
-        float shaftRpm = readShaftRpm(duration);
+        unsigned long tachPulses = 0;
+        float shaftRpm = readShaftRpm(&tachPulses);
 
         // Continuity equation: velocity = flow rate / area
         float flowRateM3s = (flowRateLmin / 60.0f) / 1000.0f;
@@ -56,8 +57,13 @@ void loop() {
         jsonPayload += "\"flow_rate_lmin\":" + String(flowRateLmin, 2) + ",";
         jsonPayload += "\"flow_velocity_ms\":" + String(velocityMs, 2) + ",";
         jsonPayload += "\"torque_nm\":0.00,";
-        jsonPayload += "\"shaft_rpm\":" + String(shaftRpm, 1);
+        jsonPayload += "\"shaft_rpm\":" + String(shaftRpm, 2);
         jsonPayload += "}";
+
+        if (TACH_DEBUG) {
+            Serial.print(" [TACH] pulses this second: ");
+            Serial.println(tachPulses);
+        }
 
         // Stream 1: Wi-Fi
         udp.beginPacket(udpAddress, udpPort);

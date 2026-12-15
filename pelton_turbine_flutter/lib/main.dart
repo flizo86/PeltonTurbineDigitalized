@@ -505,6 +505,13 @@ class _WizardScreenState extends State<WizardScreen> {
 
   double _liveValue(LogColumn c) => (_live[c.unit.quantity] ?? 0.0) * c.unit.factor;
 
+  // Live value text. Shaft speed gets more digits so 1103.40 is not shown as 1103.
+  String _fmtLive(LogColumn c) {
+    if (!_isConnected) return '-- ${c.unit.label}';
+    final digits = c.unit.quantity == 'rpm' ? 6 : 4; // significant digits
+    return '${_liveValue(c).toStringAsPrecision(digits)} ${c.unit.label}';
+  }
+
   // ------------------------------------------------------------ RECORDING
   Future<void> _toggleRecording() async {
     if (_isRecording) {
@@ -1218,7 +1225,7 @@ class _WizardScreenState extends State<WizardScreen> {
               fit: BoxFit.scaleDown,
               alignment: Alignment.centerRight,
               child: Text(
-                '${_isConnected ? _liveValue(c).toStringAsPrecision(4) : '--'} ${c.unit.label}',
+                _fmtLive(c),
                 style: const TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold),
               ),
             ),
