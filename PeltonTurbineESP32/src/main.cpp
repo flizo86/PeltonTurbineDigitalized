@@ -4,7 +4,7 @@
 #include "flowmeter.h"
 #include "tachometer.h"
 
-constexpr unsigned long INTERVAL_MS = 100;  // measure & transmit once per second
+constexpr unsigned long INTERVAL_MS = 200;  // measure & transmit once per second
 constexpr float BORE_AREA = 3.1416e-4f;      // internal pipe cross-section (m^2)
 
 // Wireless network settings (the ESP32 creates its own hotspot)
