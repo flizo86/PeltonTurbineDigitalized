@@ -9,11 +9,8 @@ constexpr int SPEED_SENSOR_PIN = 4;
 // How many pulses you get per shaft turn = number of marks / reflective strips /
 // holes that pass the sensor in ONE revolution. This MUST match your target,
 // otherwise the RPM is wrong by exactly that factor.
-<<<<<<< HEAD
 constexpr int PULSES_PER_REV = 2;
-=======
-constexpr int PULSES_PER_REV = 2;   // 2 matched the RS PRO on your rig
->>>>>>> 793c87e (Changes)
+
 
 // Chatter filter: edges closer together than this are ignored (microseconds).
 // Rule of thumb: less than HALF of the shortest real gap between two pulses.

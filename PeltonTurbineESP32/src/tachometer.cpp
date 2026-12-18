@@ -31,12 +31,12 @@ static void IRAM_ATTR tachISR() {
     uint32_t n = pulseIndex;
     ringUs[n % RING_N] = now;
     pulseIndex = n + 1;
-    windowPulses++;
+    windowPulses = windowPulses + 1;
 
     if (n >= (uint32_t)PULSES_PER_REV) {
         int64_t oneRevAgo = ringUs[(n - PULSES_PER_REV) % RING_N];
-        revTimeSumUs += now - oneRevAgo;
-        revTimeCount++;
+        revTimeSumUs = revTimeSumUs + (now - oneRevAgo);
+        revTimeCount = revTimeCount + 1;
     }
 }
 

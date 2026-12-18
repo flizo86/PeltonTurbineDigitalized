@@ -7,7 +7,7 @@ static volatile unsigned long pulseCount = 0;
 // Kept as a plain function in a .cpp file (not inline in a header) so the
 // IRAM_ATTR placement is reliable.
 static void IRAM_ATTR flowISR() {
-    pulseCount++;
+    pulseCount = pulseCount + 1;
 }
 
 void setupFlowmeter() {
