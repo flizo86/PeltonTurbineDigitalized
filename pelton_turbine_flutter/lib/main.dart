@@ -145,6 +145,8 @@ class _WizardScreenState extends State<WizardScreen> {
   static const int _usbMaxAttempts = 5;
   static const Color _sidebarColor = Color(0xFF0F4C81);
   static const Map<int, String> _intervals = {
+    100: '0.1 s  (10 Hz)',
+    200: '0.2 s  (5 Hz)',
     250: '0.25 s  (4 Hz)',
     500: '0.5 s  (2 Hz)',
     1000: '1 s  (1 Hz)',
