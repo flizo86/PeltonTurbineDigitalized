@@ -4,7 +4,7 @@
 #include "flowmeter.h"
 #include "tachometer.h"
 
-constexpr unsigned long INTERVAL_MS = 200;  // measure & transmit once per second
+constexpr unsigned long INTERVAL_MS = 200;   // measure & transmit every 200 ms
 constexpr float BORE_AREA = 3.1416e-4f;      // internal pipe cross-section (m^2)
 
 // Wireless network settings (the ESP32 creates its own hotspot)
@@ -44,8 +44,8 @@ void loop() {
         Serial.print(cpuTemperature, 2);
         Serial.println(" °C");
 
-        // Each module reads and resets its own counter over the same window.
-        float flowRateLmin = readFlowRateLmin(duration);
+        // Each module times its own pulses with the microsecond timer.
+        float flowRateLmin = readFlowRateLmin();
         unsigned long tachPulses = 0;
         float shaftRpm = readShaftRpm(&tachPulses);
 
@@ -54,14 +54,14 @@ void loop() {
         float velocityMs = flowRateM3s / BORE_AREA;
 
         String jsonPayload = "{";
-        jsonPayload += "\"flow_rate_lmin\":" + String(flowRateLmin, 2) + ",";
-        jsonPayload += "\"flow_velocity_ms\":" + String(velocityMs, 2) + ",";
+        jsonPayload += "\"flow_rate_lmin\":" + String(flowRateLmin, 3) + ",";
+        jsonPayload += "\"flow_velocity_ms\":" + String(velocityMs, 3) + ",";
         jsonPayload += "\"torque_nm\":0.00,";
         jsonPayload += "\"shaft_rpm\":" + String(shaftRpm, 2);
         jsonPayload += "}";
 
         if (TACH_DEBUG) {
-            Serial.print(" [TACH] pulses this second: ");
+            Serial.print(" [TACH] pulses this reading: ");
             Serial.println(tachPulses);
         }
 
