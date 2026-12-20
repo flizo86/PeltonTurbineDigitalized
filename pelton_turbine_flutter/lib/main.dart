@@ -91,6 +91,9 @@ const List<SensorDef> kSensors = [kFlowSensor, kRpmSensor, kTorqueSensor];
 // Where the ESP32 data comes from.
 enum DataSource { wifi, usb }
 
+// Table preview: passive = rolling live log, active = the recording.
+enum PreviewMode { passive, active }
+
 // One column the user adds: a name + a unit, tied to one sensor.
 class LogColumn {
   final SensorDef sensor;
@@ -194,6 +197,15 @@ class _WizardScreenState extends State<WizardScreen> {
   List<String> _recordedHeaders = [];
   final List<LogRow> _rows = [];
 
+  // --- table preview (right-hand side of page 2) ---
+  PreviewMode _previewMode = PreviewMode.passive;
+  static const int _previewMax = 500;          // rows kept in the passive buffer
+  Timer? _previewTimer;
+  final List<LogRow> _previewRows = [];         // passive rows, newest last
+  List<LogColumn> _previewCols = [];            // columns the passive rows belong to
+  int _previewIndex = 0;                        // passive samples since the last reset
+  DateTime _previewStart = DateTime.now();
+
   bool get _isConnected =>
       _lastPacket != null && DateTime.now().difference(_lastPacket!) < _staleAfter;
 
@@ -207,12 +219,16 @@ class _WizardScreenState extends State<WizardScreen> {
     });
     // USB watchdog: refreshes the port list, detects unplugging, retries.
     _usbTimer = Timer.periodic(const Duration(seconds: 1), (_) => _usbTick());
+    // Passive preview: samples at the chosen frequency all the time.
+    _resetPreview();
+    _restartPreviewTimer();
   }
 
   @override
   void dispose() {
     _uiTimer?.cancel();
     _usbTimer?.cancel();
+    _previewTimer?.cancel();
     _sampleTimer?.cancel();
     _udpSocket?.close();
     _closeUsb();
@@ -497,11 +513,17 @@ class _WizardScreenState extends State<WizardScreen> {
 
   // -------------------------------------------------------------- COLUMNS
   void _addColumn(SensorDef sensor) {
-    setState(() => _columns.add(LogColumn(sensor)));
+    setState(() {
+      _columns.add(LogColumn(sensor));
+      _resetPreview();
+    });
   }
 
   void _removeColumn(LogColumn c) {
-    setState(() => _columns.remove(c));
+    setState(() {
+      _columns.remove(c);
+      _resetPreview();
+    });
     c.name.dispose();
   }
 
@@ -512,6 +534,41 @@ class _WizardScreenState extends State<WizardScreen> {
     if (!_isConnected) return '-- ${c.unit.label}';
     final digits = c.unit.quantity == 'rpm' ? 6 : 4; // significant digits
     return '${_liveValue(c).toStringAsPrecision(digits)} ${c.unit.label}';
+  }
+
+  // -------------------------------------------------------------- PREVIEW
+  void _restartPreviewTimer() {
+    _previewTimer?.cancel();
+    _previewTimer = Timer.periodic(Duration(milliseconds: _intervalMs), (_) => _previewTick());
+  }
+
+  void _resetPreview() {
+    final now = DateTime.now();
+    _previewRows.clear();
+    _previewCols = List<LogColumn>.of(_columns);
+    _previewIndex = 0;
+    _previewStart = DateTime(now.year, now.month, now.day, now.hour, now.minute, now.second);
+  }
+
+  // Passive mode: logs into a rolling buffer at the chosen frequency, all the
+  // time, whether or not you are recording. It is never written to a file.
+  void _previewTick() {
+    if (!mounted || _columns.isEmpty || _lastPacket == null) return;
+    final connected = _isConnected;
+    final values = _columns
+        .map<double?>((c) => connected ? double.parse(_liveValue(c).toStringAsPrecision(6)) : null)
+        .toList();
+    final n = _previewIndex++;
+    final stamp = _previewStart.add(Duration(milliseconds: n * _intervalMs));
+    setState(() {
+      _previewRows.add(LogRow(_fmtTime(stamp), n * _intervalMs / 1000.0, values));
+      if (_previewRows.length > _previewMax) _previewRows.removeAt(0);
+    });
+  }
+
+  String _fmtNum(double? v) {
+    if (v == null) return '—';
+    return v.abs() >= 100 ? v.toStringAsFixed(2) : v.toStringAsPrecision(5);
   }
 
   // ------------------------------------------------------------ RECORDING
@@ -544,6 +601,7 @@ class _WizardScreenState extends State<WizardScreen> {
       _recordedHeaders = _columns.map((c) => c.header).toList();
       _recordStart = DateTime(now.year, now.month, now.day, now.hour, now.minute, now.second);
       _isRecording = true;
+      _previewMode = PreviewMode.active;
     });
     _stopwatch
       ..reset()
@@ -1117,7 +1175,7 @@ class _WizardScreenState extends State<WizardScreen> {
 
   // ------------------------------------------------------------ PAGE 2
   Widget _sensorsPage() {
-    return Column(
+    final left = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         for (final s in kSensors) _sensorSection(s),
@@ -1125,6 +1183,168 @@ class _WizardScreenState extends State<WizardScreen> {
         _recordBar(),
         const SizedBox(height: 12),
       ],
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth >= 1000) {
+          // Wide window: preview on the side.
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(flex: 11, child: left),
+              const SizedBox(width: 16),
+              Expanded(flex: 9, child: _previewPanel(height: 640)),
+            ],
+          );
+        }
+        // Narrow window: preview below.
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [left, _previewPanel(height: 420)],
+        );
+      },
+    );
+  }
+
+  Widget _previewPanel({required double height}) {
+    final active = _previewMode == PreviewMode.active;
+    final freq = _intervals[_intervalMs] ?? '$_intervalMs ms';
+    final rows = active ? _rows : _previewRows;
+    final headers = active
+        ? (_recordedHeaders.isNotEmpty ? _recordedHeaders : _columns.map((c) => c.header).toList())
+        : _previewCols.map((c) => c.header).toList();
+
+    String desc;
+    Color descColor = Colors.grey;
+    if (active) {
+      if (_isRecording) {
+        desc = 'RECORDING: these rows are saved by Export As. New row every $freq.';
+        descColor = Colors.redAccent;
+      } else {
+        desc = 'Recorded rows (${_rows.length}), saved by Export As. Sampled every $freq.';
+      }
+    } else {
+      desc = 'Live rolling log (last $_previewMax rows), new row every $freq. Not saved.';
+    }
+
+    String? emptyMsg;
+    if (active && _rows.isEmpty) {
+      emptyMsg = 'Press Record to start logging here.';
+    } else if (!active && _columns.isEmpty) {
+      emptyMsg = 'Add at least one column to start the live preview.';
+    } else if (!active && _previewRows.isEmpty) {
+      emptyMsg = 'Waiting for ESP32 data...';
+    }
+
+    return SizedBox(
+      height: height,
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.table_chart, color: Colors.blueAccent),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text('Table preview', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                  ),
+                  if (!active)
+                    TextButton(
+                      onPressed: _previewRows.isEmpty ? null : () => setState(_resetPreview),
+                      child: const Text('Clear'),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              SegmentedButton<PreviewMode>(
+                segments: const [
+                  ButtonSegment(value: PreviewMode.passive, icon: Icon(Icons.visibility), label: Text('Passive')),
+                  ButtonSegment(value: PreviewMode.active, icon: Icon(Icons.fiber_manual_record), label: Text('Active')),
+                ],
+                selected: {_previewMode},
+                onSelectionChanged: (sel) => setState(() => _previewMode = sel.first),
+              ),
+              const SizedBox(height: 6),
+              Text(desc, style: TextStyle(fontSize: 12, color: descColor)),
+              const Divider(height: 16),
+              Expanded(
+                child: emptyMsg != null
+                    ? Center(child: Text(emptyMsg, style: const TextStyle(color: Colors.grey)))
+                    : _previewTable(headers, rows),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Newest row on top, so you never have to scroll to see the latest values.
+  Widget _previewTable(List<String> headers, List<LogRow> rows) {
+    const double wTime = 100, wElapsed = 80, wVal = 120;
+    const headStyle = TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.lightBlueAccent);
+    const bodyStyle = TextStyle(fontSize: 12, fontFeatures: [FontFeature.tabularFigures()]);
+
+    Widget cell(String t, double w, {TextStyle style = bodyStyle, TextAlign align = TextAlign.right}) {
+      return SizedBox(
+        width: w,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+          child: Text(t, textAlign: align, maxLines: 1, overflow: TextOverflow.ellipsis, style: style),
+        ),
+      );
+    }
+
+    final natural = wTime + wElapsed + headers.length * wVal;
+    final count = rows.length > 300 ? 300 : rows.length; // show the latest 300
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = natural > constraints.maxWidth ? natural : constraints.maxWidth;
+        return SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SizedBox(
+            width: width,
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    cell('Time', wTime, style: headStyle, align: TextAlign.left),
+                    cell('Elapsed (s)', wElapsed, style: headStyle),
+                    for (final h in headers) cell(h, wVal, style: headStyle),
+                  ],
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: ListView.builder(
+                    itemCount: count,
+                    itemBuilder: (context, i) {
+                      final r = rows[rows.length - 1 - i];
+                      final time = r.timestamp.length > 11 ? r.timestamp.substring(11) : r.timestamp;
+                      final el = r.elapsed == r.elapsed.roundToDouble()
+                          ? r.elapsed.toStringAsFixed(0)
+                          : r.elapsed.toStringAsFixed(2);
+                      return Container(
+                        color: i.isEven ? Colors.white.withValues(alpha: 0.04) : null,
+                        child: Row(
+                          children: [
+                            cell(time, wTime, align: TextAlign.left),
+                            cell(el, wElapsed),
+                            for (final v in r.values) cell(_fmtNum(v), wVal),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -1217,7 +1437,12 @@ class _WizardScreenState extends State<WizardScreen> {
               onChanged: _isRecording
                   ? null
                   : (u) {
-                      if (u != null) setState(() => c.unit = u);
+                      if (u != null) {
+                        setState(() {
+                          c.unit = u;
+                          _resetPreview();
+                        });
+                      }
                     },
             ),
           ),
@@ -1286,7 +1511,13 @@ class _WizardScreenState extends State<WizardScreen> {
                   onChanged: _isRecording
                       ? null
                       : (v) {
-                          if (v != null) setState(() => _intervalMs = v);
+                          if (v != null) {
+                            setState(() {
+                              _intervalMs = v;
+                              _resetPreview();
+                            });
+                            _restartPreviewTimer();
+                          }
                         },
                 ),
                 ElevatedButton.icon(
