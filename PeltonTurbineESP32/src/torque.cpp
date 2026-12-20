@@ -7,44 +7,45 @@
 static portMUX_TYPE hxMux = portMUX_INITIALIZER_UNLOCKED;
 static Preferences prefs;
 
-// Calibration (stored in flash, survives resets and re-uploads of the program)
-static long offsetCounts = 0;         // raw reading at zero load
-static float countsPerNewton = 0.0f;  // 0 = not calibrated yet
+struct Cell {
+    int dt;
+    int sck;
+    const char* keyOffset;     // flash keys for the calibration
+    const char* keyCpn;
+    long offset;               // raw reading at zero load
+    float cpn;                 // counts per newton, 0 = not calibrated yet
+    double sum;                // raw samples since the last readTorqueNm()
+    unsigned long count;
+    unsigned long lastSampleMs;
+    unsigned long lastWarnMs;
+    bool filteredValid;
+    float forceN;              // smoothed force
+};
 
-// Samples collected since the last readTorqueNm()
-static double sampleSum = 0;
-static unsigned long sampleCount = 0;
-static unsigned long lastSampleMs = 0;
-static bool filteredValid = false;
-static float filteredForceN = 0.0f;
+static Cell cells[2] = {
+    {CELL1_DT_PIN, CELL1_SCK_PIN, "off1", "cpn1", 0, 0.0f, 0, 0, 0, 0, false, 0.0f},
+    {CELL2_DT_PIN, CELL2_SCK_PIN, "off2", "cpn2", 0, 0.0f, 0, 0, 0, 0, false, 0.0f},
+};
 
-static void warnEvery(unsigned long periodMs, unsigned long* last, const char* text) {
-    unsigned long now = millis();
-    if (now - *last >= periodMs) {
-        *last = now;
-        Serial.println(text);
-    }
-}
-
-// Reads one sample if the HX711 has one ready. Does not wait.
-static bool readRaw(long* out) {
-    if (digitalRead(TORQUE_DT_PIN) == HIGH) return false;   // DT low = data ready
+// Reads one sample from a cell if it has one ready. Does not wait.
+static bool readRaw(Cell& c, long* out) {
+    if (digitalRead(c.dt) == HIGH) return false;   // DT low = data ready
 
     uint32_t value = 0;
-    // Keep interrupts off while clocking: the HX711 powers down if SCK stays
-    // high for more than about 60 us.
+    // Interrupts off while clocking: the HX711 powers down if SCK stays high
+    // for more than about 60 us.
     portENTER_CRITICAL(&hxMux);
     for (int i = 0; i < 24; i++) {
-        digitalWrite(TORQUE_SCK_PIN, HIGH);
+        digitalWrite(c.sck, HIGH);
         delayMicroseconds(1);
-        value = (value << 1) | (uint32_t)(digitalRead(TORQUE_DT_PIN) ? 1 : 0);
-        digitalWrite(TORQUE_SCK_PIN, LOW);
+        value = (value << 1) | (uint32_t)(digitalRead(c.dt) ? 1 : 0);
+        digitalWrite(c.sck, LOW);
         delayMicroseconds(1);
     }
-    // 25th pulse = next conversion uses channel A, gain 128
-    digitalWrite(TORQUE_SCK_PIN, HIGH);
+    // 25th pulse: next conversion uses channel A, gain 128
+    digitalWrite(c.sck, HIGH);
     delayMicroseconds(1);
-    digitalWrite(TORQUE_SCK_PIN, LOW);
+    digitalWrite(c.sck, LOW);
     delayMicroseconds(1);
     portEXIT_CRITICAL(&hxMux);
 
@@ -53,17 +54,17 @@ static bool readRaw(long* out) {
     return true;
 }
 
-// Blocking average of n samples (only used by the calibration commands).
-static bool averageRaw(int n, unsigned long timeoutMs, double* avg) {
+// Blocking average of n samples (only used by the typed commands).
+static bool averageRaw(Cell& c, int n, unsigned long timeoutMs, double* avg) {
     double sum = 0;
     int got = 0;
     unsigned long start = millis();
     while (got < n && (millis() - start) < timeoutMs) {
         long r;
-        if (readRaw(&r)) {
+        if (readRaw(c, &r)) {
             sum += r;
             got++;
-            lastSampleMs = millis();
+            c.lastSampleMs = millis();
         }
         delay(1);
     }
@@ -72,111 +73,143 @@ static bool averageRaw(int n, unsigned long timeoutMs, double* avg) {
     return true;
 }
 
-static void resetAccumulators() {
-    sampleSum = 0;
-    sampleCount = 0;
-    filteredValid = false;
+static void resetCell(Cell& c) {
+    c.sum = 0;
+    c.count = 0;
+    c.filteredValid = false;
 }
 
 void setupTorque() {
-    pinMode(TORQUE_SCK_PIN, OUTPUT);
-    digitalWrite(TORQUE_SCK_PIN, LOW);     // SCK low = HX711 awake
-    pinMode(TORQUE_DT_PIN, INPUT);
-
     prefs.begin("torque", false);
-    offsetCounts = prefs.getLong("offset", 0);
-    countsPerNewton = prefs.getFloat("cpn", 0.0f);
-    lastSampleMs = millis();
-
-    Serial.printf("[TORQUE] arm = %.3f m (set TORQUE_ARM_M to your real value)\n", TORQUE_ARM_M);
-    if (countsPerNewton == 0.0f) {
-        Serial.println("[TORQUE] not calibrated: send t (zero), then c<grams> with a known weight, e.g. c500");
-    } else {
-        Serial.printf("[TORQUE] calibration loaded: offset %ld counts, %.2f counts/N\n", offsetCounts, countsPerNewton);
+    for (int i = 0; i < 2; i++) {
+        Cell& c = cells[i];
+        pinMode(c.sck, OUTPUT);
+        digitalWrite(c.sck, LOW);          // SCK low = HX711 awake
+        pinMode(c.dt, INPUT);
+        c.offset = prefs.getLong(c.keyOffset, 0);
+        c.cpn = prefs.getFloat(c.keyCpn, 0.0f);
+        c.lastSampleMs = millis();
+        if (c.cpn == 0.0f) {
+            Serial.printf("[TORQUE] cell %d not calibrated yet\n", i + 1);
+        } else {
+            Serial.printf("[TORQUE] cell %d calibration loaded: offset %ld, %.2f counts/N\n", i + 1, c.offset, c.cpn);
+        }
     }
+    Serial.printf("[TORQUE] arm = %.3f m (set TORQUE_ARM_M to your real value)\n", TORQUE_ARM_M);
+    Serial.println("[TORQUE] commands: t (zero), c1 <grams> / c2 <grams> (calibrate), p (raw readings)");
 }
 
 void torquePoll() {
-    long raw;
-    if (readRaw(&raw)) {
-        sampleSum += raw;
-        sampleCount++;
-        lastSampleMs = millis();
+    for (int i = 0; i < 2; i++) {
+        Cell& c = cells[i];
+        long raw;
+        if (readRaw(c, &raw)) {
+            c.sum += raw;
+            c.count++;
+            c.lastSampleMs = millis();
+        }
     }
 }
 
-float readTorqueNm() {
-    static unsigned long lastWarnMs = 0;
+// Updates the smoothed force of one cell. Returns false if it cannot be used.
+static bool updateCell(int i) {
+    Cell& c = cells[i];
+    unsigned long now = millis();
 
-    if (millis() - lastSampleMs > 2000) {
-        warnEvery(5000, &lastWarnMs, "[TORQUE] no data from HX711: check VCC=3V3, GND, DT=GPIO19, SCK=GPIO18");
-        resetAccumulators();
-        return 0.0f;
+    if (now - c.lastSampleMs > 2000) {
+        if (now - c.lastWarnMs >= 5000) {
+            c.lastWarnMs = now;
+            Serial.printf("[TORQUE] no data from HX711 #%d: check VCC=3V3, GND, DT=GPIO%d, SCK=GPIO%d\n",
+                          i + 1, c.dt, c.sck);
+        }
+        resetCell(c);
+        return false;
     }
-    if (countsPerNewton == 0.0f) {
-        warnEvery(10000, &lastWarnMs, "[TORQUE] not calibrated: send t, then c<grams> (e.g. c500)");
-        resetAccumulators();
-        return 0.0f;
+    if (c.cpn == 0.0f) {
+        if (now - c.lastWarnMs >= 10000) {
+            c.lastWarnMs = now;
+            Serial.printf("[TORQUE] cell %d not calibrated: send t, then c%d <grams>\n", i + 1, i + 1);
+        }
+        resetCell(c);
+        return false;
     }
 
-    if (sampleCount > 0) {
-        double avgRaw = sampleSum / (double)sampleCount;
-        sampleSum = 0;
-        sampleCount = 0;
-        float forceN = TORQUE_SIGN * (float)((avgRaw - (double)offsetCounts) / (double)countsPerNewton);
-        if (!filteredValid) {
-            filteredForceN = forceN;
-            filteredValid = true;
+    if (c.count > 0) {
+        double avgRaw = c.sum / (double)c.count;
+        c.sum = 0;
+        c.count = 0;
+        float f = (float)((avgRaw - (double)c.offset) / (double)c.cpn);
+        if (!c.filteredValid) {
+            c.forceN = f;
+            c.filteredValid = true;
         } else {
-            filteredForceN += TORQUE_SMOOTHING * (forceN - filteredForceN);
+            c.forceN += TORQUE_SMOOTHING * (f - c.forceN);
         }
     }
     // (no new sample since the last call: keep the previous value)
-    return (filteredForceN - TORQUE_OPPOSING_FORCE_N) * TORQUE_ARM_M;
+    return c.filteredValid;
+}
+
+float readTorqueNm() {
+    bool ok1 = updateCell(0);
+    bool ok2 = updateCell(1);
+    if (!ok1 || !ok2) return 0.0f;
+    return TORQUE_SIGN * (cells[0].forceN - cells[1].forceN) * TORQUE_ARM_M;
+}
+
+float readForceN(int cell) {
+    if (cell < 0 || cell > 1) return 0.0f;
+    return cells[cell].filteredValid ? cells[cell].forceN : 0.0f;
 }
 
 // ---------------------------------------------------------------- commands
-static void cmdTare() {
+static void tareCell(int i) {
+    Cell& c = cells[i];
     double avg;
-    if (!averageRaw(10, 3000, &avg)) {
-        Serial.println("[TORQUE] tare failed: no data from HX711");
+    if (!averageRaw(c, 10, 3000, &avg)) {
+        Serial.printf("[TORQUE] tare cell %d failed: no data from HX711 #%d\n", i + 1, i + 1);
         return;
     }
-    offsetCounts = (long)llround(avg);
-    prefs.putLong("offset", offsetCounts);
-    resetAccumulators();
-    Serial.printf("[TORQUE] zero set: offset %ld counts\n", offsetCounts);
+    c.offset = (long)llround(avg);
+    prefs.putLong(c.keyOffset, c.offset);
+    resetCell(c);
+    Serial.printf("[TORQUE] cell %d zero set: offset %ld counts\n", i + 1, c.offset);
 }
 
-static void cmdCalibrate(float grams) {
+static void calibrateCell(int i, float grams) {
+    Cell& c = cells[i];
     if (grams <= 0.0f) {
-        Serial.println("[TORQUE] usage: c<grams>, for example c500");
+        Serial.printf("[TORQUE] usage: c%d <grams>, for example c%d 500\n", i + 1, i + 1);
         return;
     }
     double avg;
-    if (!averageRaw(10, 3000, &avg)) {
-        Serial.println("[TORQUE] calibration failed: no data from HX711");
+    if (!averageRaw(c, 10, 3000, &avg)) {
+        Serial.printf("[TORQUE] calibration failed: no data from HX711 #%d\n", i + 1);
         return;
     }
-    double delta = avg - (double)offsetCounts;
+    double delta = avg - (double)c.offset;
     if (fabs(delta) < 100.0) {
-        Serial.println("[TORQUE] reading did not change: tare with no load first, then hang the weight and send c<grams>");
+        Serial.printf("[TORQUE] cell %d reading did not change: send t with no load first, then hang the weight and send c%d <grams>\n",
+                      i + 1, i + 1);
         return;
     }
     double newtons = (double)grams / 1000.0 * 9.80665;
-    countsPerNewton = (float)(delta / newtons);
-    prefs.putFloat("cpn", countsPerNewton);
-    resetAccumulators();
-    Serial.printf("[TORQUE] calibrated: %.2f counts/N (%.0f g = %.3f N)\n", countsPerNewton, grams, newtons);
+    c.cpn = (float)(delta / newtons);
+    prefs.putFloat(c.keyCpn, c.cpn);
+    resetCell(c);
+    Serial.printf("[TORQUE] cell %d calibrated: %.2f counts/N (%.0f g = %.3f N)\n", i + 1, c.cpn, grams, newtons);
 }
 
-static void cmdPrint() {
-    double avg;
-    if (!averageRaw(5, 2000, &avg)) {
-        Serial.println("[TORQUE] no data from HX711");
-        return;
+static void printRaw() {
+    for (int i = 0; i < 2; i++) {
+        double avg;
+        if (averageRaw(cells[i], 5, 2000, &avg)) {
+            Serial.printf("[TORQUE] cell %d raw %.0f (offset %ld, %.2f counts/N)\n", i + 1, avg, cells[i].offset, cells[i].cpn);
+        } else {
+            Serial.printf("[TORQUE] cell %d: no data from HX711 #%d (DT=GPIO%d, SCK=GPIO%d)\n",
+                          i + 1, i + 1, cells[i].dt, cells[i].sck);
+        }
     }
-    Serial.printf("[TORQUE] raw %.0f, offset %ld, counts/N %.2f\n", avg, offsetCounts, countsPerNewton);
 }
 
 static void runCommand(char* cmd) {
@@ -184,15 +217,15 @@ static void runCommand(char* cmd) {
         if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);   // lower case
     }
     if (cmd[0] == 't') {
-        cmdTare();
-    } else if (cmd[0] == 'c') {
-        const char* p = cmd + 1;
-        if (strncmp(cmd, "cal", 3) == 0) p = cmd + 3;
-        cmdCalibrate((float)atof(p));
+        if (cmd[1] == '1') tareCell(0);
+        else if (cmd[1] == '2') tareCell(1);
+        else { tareCell(0); tareCell(1); }
+    } else if (cmd[0] == 'c' && (cmd[1] == '1' || cmd[1] == '2') && cmd[2] == ' ') {
+        calibrateCell(cmd[1] - '1', (float)atof(cmd + 3));
     } else if (cmd[0] == 'p') {
-        cmdPrint();
+        printRaw();
     } else {
-        Serial.println("[TORQUE] commands: t (zero), c<grams> (calibrate), p (print)");
+        Serial.println("[TORQUE] commands: t (zero both), t1 / t2, c1 <grams> / c2 <grams> (with a space), p");
     }
 }
 

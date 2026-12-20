@@ -3,6 +3,7 @@
 #include <WiFiUdp.h>
 #include "flowmeter.h"
 #include "tachometer.h"
+#include "torque.h"
 
 constexpr unsigned long INTERVAL_MS = 200;   // measure & transmit every 200 ms
 constexpr float BORE_AREA = 3.1416e-4f;      // internal pipe cross-section (m^2)
@@ -21,6 +22,7 @@ void setup() {
 
     setupFlowmeter();
     setupTachometer();
+    setupTorque();
 
     Serial.print("Starting access point...");
     WiFi.softAP(ssid, password);
@@ -33,6 +35,9 @@ void setup() {
 }
 
 void loop() {
+    torquePoll();            // read both HX711 boards whenever a new sample is ready
+    torqueHandleSerial();    // calibration commands typed in the serial monitor
+
     unsigned long currentMillis = millis();
     unsigned long duration = currentMillis - lastMillis;
 
@@ -48,6 +53,9 @@ void loop() {
         float flowRateLmin = readFlowRateLmin();
         unsigned long tachPulses = 0;
         float shaftRpm = readShaftRpm(&tachPulses);
+        float torqueNm = readTorqueNm();
+        float force1N = readForceN(0);
+        float force2N = readForceN(1);
 
         // Continuity equation: velocity = flow rate / area
         float flowRateM3s = (flowRateLmin / 60.0f) / 1000.0f;
@@ -56,7 +64,9 @@ void loop() {
         String jsonPayload = "{";
         jsonPayload += "\"flow_rate_lmin\":" + String(flowRateLmin, 3) + ",";
         jsonPayload += "\"flow_velocity_ms\":" + String(velocityMs, 3) + ",";
-        jsonPayload += "\"torque_nm\":0.00,";
+        jsonPayload += "\"torque_nm\":" + String(torqueNm, 3) + ",";
+        jsonPayload += "\"force1_n\":" + String(force1N, 3) + ",";
+        jsonPayload += "\"force2_n\":" + String(force2N, 3) + ",";
         jsonPayload += "\"shaft_rpm\":" + String(shaftRpm, 2);
         jsonPayload += "}";
 

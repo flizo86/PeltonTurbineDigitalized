@@ -1,43 +1,44 @@
 #pragma once
 #include <Arduino.h>
 
-// ---- HX711 wiring (single load cell, channel A, gain 128) ----
-constexpr int TORQUE_DT_PIN = 19;    // HX711 DT  (data)  -> GPIO19
-constexpr int TORQUE_SCK_PIN = 18;   // HX711 SCK (clock) -> GPIO18
-// HX711 VCC -> 3V3, GND -> GND. Load cell on E+, E-, A+, A- only.
+// ---- Two HX711 boards, one load cell on each (one per spring-balance side) ----
+// HX711 #1
+constexpr int CELL1_DT_PIN = 17;
+constexpr int CELL1_SCK_PIN = 16;
+// HX711 #2
+constexpr int CELL2_DT_PIN = 19;
+constexpr int CELL2_SCK_PIN = 18;
+// Both boards: VCC -> 3V3, GND -> GND, load cell on E+, E-, A+, A- only.
 
-// ---- Turning the measured force into torque ----
-//   torque (Nm) = (measured force (N) - TORQUE_OPPOSING_FORCE_N) x TORQUE_ARM_M
+// torque (Nm) = TORQUE_SIGN x (force1 - force2) x TORQUE_ARM_M
 //
 // TORQUE_ARM_M: distance from the shaft centre to the line of the force, in
-//   metres (for a brake band over a pulley: pulley radius, plus half the rope
+//   metres (brake band over a pulley: pulley radius, plus half the rope
 //   thickness). 0.05 is only a PLACEHOLDER. MEASURE YOURS and change it.
 constexpr float TORQUE_ARM_M = 0.05f;
 
-// If the other end of the brake band carries a known fixed load (for example a
-// hanging weight), put its force here in newtons. Leave 0 if the load cell
-// measures the whole braking force by itself.
-constexpr float TORQUE_OPPOSING_FORCE_N = 0.0f;
-
-// +1 or -1. Flip it if pulling the way you expect gives a negative number.
+// +1 or -1. Flip it if the torque comes out negative when it should be positive.
 constexpr float TORQUE_SIGN = 1.0f;
 
-// Smoothing of the force reading: 1.0 = none, 0.5 = moderate, 0.2 = heavy.
-// Smaller values are steadier but react more slowly.
+// Smoothing of each force reading: 1.0 = none, 0.5 = moderate, 0.2 = heavy.
 constexpr float TORQUE_SMOOTHING = 0.5f;
 
 void setupTorque();
 
-// Call as often as you like (every loop). Reads the HX711 whenever it has a
-// new sample ready, without waiting.
+// Call every loop. Reads each HX711 whenever it has a new sample ready.
 void torquePoll();
 
-// Call every loop. Listens for calibration commands typed in the serial monitor:
-//   t           tare: set the current load as zero
-//   c<grams>    calibrate: hang a known mass (e.g. c500 for 500 g), after taring
-//   p           print the current raw reading
+// Call every loop. Listens for commands typed in the serial monitor:
+//   t           zero both cells (no load on them)
+//   t1 / t2     zero one cell
+//   c1 500      calibrate cell 1 with a known 500 g hanging on it
+//   c2 500      calibrate cell 2 the same way (note the SPACE after c1 / c2)
+//   p           print the raw readings of both cells
 void torqueHandleSerial();
 
-// Returns the torque in Nm, averaged over the samples since the last call.
-// Returns 0 until calibrated, or if the HX711 is not responding.
+// Torque in Nm, from the samples since the last call. 0 if a cell is not
+// calibrated or not responding.
 float readTorqueNm();
+
+// Last smoothed force of cell 1 or 2, in newtons (call after readTorqueNm()).
+float readForceN(int cell);
