@@ -8,16 +8,11 @@
 #include "tachometer.h"
 #include "torque.h"
 
-<<<<<<< HEAD
-constexpr unsigned long INTERVAL_MS = 200;   // measure & transmit every 200 ms
-=======
 // How often a reading is sent. The app changes this by sending "interval <ms>"
 // over USB or Wi-Fi, so this is only the value used right after power-up.
 constexpr unsigned long DEFAULT_INTERVAL_MS = 200;
 constexpr unsigned long MIN_INTERVAL_MS = 50;
 constexpr unsigned long MAX_INTERVAL_MS = 60000;
-
->>>>>>> cd944f9 (Changes)
 constexpr float BORE_AREA = 3.1416e-4f;      // internal pipe cross-section (m^2)
 
 // Wireless network settings (the ESP32 creates its own hotspot)
