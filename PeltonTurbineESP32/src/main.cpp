@@ -5,7 +5,7 @@
 #include "tachometer.h"
 #include "torque.h"
 
-constexpr unsigned long INTERVAL_MS = 1000;   // measure & transmit every 200 ms
+constexpr unsigned long INTERVAL_MS = 200;   // measure & transmit every 200 ms
 constexpr float BORE_AREA = 3.1416e-4f;      // internal pipe cross-section (m^2)
 
 // Wireless network settings (the ESP32 creates its own hotspot)
