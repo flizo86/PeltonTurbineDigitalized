@@ -8,7 +8,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:archive/archive.dart';
 import 'package:flutter_libserialport/flutter_libserialport.dart';
 
-import 'models/sensor_models.dart';
+import '../models/sensor_models.dart';
 
 // Where the ESP32 data comes from.
 enum DataSource { wifi, usb }
