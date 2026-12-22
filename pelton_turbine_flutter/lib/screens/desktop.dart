@@ -9,6 +9,7 @@ import 'package:archive/archive.dart';
 import 'package:flutter_libserialport/flutter_libserialport.dart';
 
 import '../models/sensor_models.dart';
+import '../services/esp32_service.dart';
 
 // Where the ESP32 data comes from.
 enum DataSource { wifi, usb }
@@ -258,34 +259,25 @@ class _WizardScreenState extends State<WizardScreen> {
     }
   }
 
-  void _parseSensorJson(String rawData) {
-    double? grab(String key) {
-      final m = RegExp('"$key":\\s*(-?[0-9.]+)').firstMatch(rawData);
-      return m == null ? null : double.tryParse(m.group(1)!);
+    void _parseSensorJson(String rawData) {
+        final readings = Esp32Service.parseSensorData(rawData);
+
+     if (readings.isEmpty || !mounted) {
+      return;
     }
 
-    final flow = grab('flow_rate_lmin');
-    final vel = grab('flow_velocity_ms');
-    final tq = grab('torque_nm');
-    final f1 = grab('force1_n');
-    final f2 = grab('force2_n');
-    final rpm = grab('shaft_rpm');
-    if (!mounted) return;
     setState(() {
-      _lastPacket = DateTime.now();
-      if (_source == DataSource.usb) {
+        _lastPacket = DateTime.now();
+
+        if (_source == DataSource.usb) {
         _usbAttempts = 0;
         _usbError = null;
-      }
-      if (flow != null) _live['flow_rate'] = flow;
-      if (vel != null) _live['velocity'] = vel;
-      if (tq != null) _live['torque'] = tq;
-      if (f1 != null) _live['force1'] = f1;
-      if (f2 != null) _live['force2'] = f2;
-      if (rpm != null) _live['rpm'] = rpm;
-    });
-  }
+        }
 
+        _live.addAll(readings);
+      }
+    );
+}
   // ------------------------------------------------------------ SOURCE / USB
   String get _sourceLabel =>
       _source == DataSource.wifi ? 'Wi-Fi (UDP)' : 'USB cable (${_selectedPort ?? 'serial'})';
