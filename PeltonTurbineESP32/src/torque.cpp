@@ -17,7 +17,7 @@ struct Cell {
     double sum;                // raw samples since the last readTorqueNm()
     unsigned long count;
     unsigned long lastSampleMs;
-    long lastRaw;              // last raw reading, for the status line
+    unsigned long lastWarnMs;
     bool filteredValid;
     float forceN;              // smoothed force
 };
@@ -64,7 +64,6 @@ static bool averageRaw(Cell& c, int n, unsigned long timeoutMs, double* avg) {
         if (readRaw(c, &r)) {
             sum += r;
             got++;
-            c.lastRaw = r;
             c.lastSampleMs = millis();
         }
         delay(1);
@@ -107,7 +106,6 @@ void torquePoll() {
         if (readRaw(c, &raw)) {
             c.sum += raw;
             c.count++;
-            c.lastRaw = raw;
             c.lastSampleMs = millis();
         }
     }
@@ -116,12 +114,22 @@ void torquePoll() {
 // Updates the smoothed force of one cell. Returns false if it cannot be used.
 static bool updateCell(int i) {
     Cell& c = cells[i];
+    unsigned long now = millis();
 
-    if (millis() - c.lastSampleMs > 2000) {      // HX711 silent
+    if (now - c.lastSampleMs > 2000) {
+        if (now - c.lastWarnMs >= 5000) {
+            c.lastWarnMs = now;
+            Serial.printf("[TORQUE] no data from HX711 #%d: check VCC=3V3, GND, DT=GPIO%d, SCK=GPIO%d\n",
+                          i + 1, c.dt, c.sck);
+        }
         resetCell(c);
         return false;
     }
-    if (c.cpn == 0.0f) {                         // not calibrated yet
+    if (c.cpn == 0.0f) {
+        if (now - c.lastWarnMs >= 10000) {
+            c.lastWarnMs = now;
+            Serial.printf("[TORQUE] cell %d not calibrated: send t, then c%d <grams>\n", i + 1, i + 1);
+        }
         resetCell(c);
         return false;
     }
@@ -142,31 +150,9 @@ static bool updateCell(int i) {
     return c.filteredValid;
 }
 
-// One line per second on the serial monitor: tells you what each cell is doing.
-static void printStatus() {
-    static unsigned long lastMs = 0;
-    unsigned long now = millis();
-    if (now - lastMs < 1000) return;
-    lastMs = now;
-
-    char text[2][72];
-    for (int i = 0; i < 2; i++) {
-        Cell& c = cells[i];
-        if (now - c.lastSampleMs > 2000) {
-            snprintf(text[i], sizeof(text[i]), "NO DATA (check wiring: DT=GPIO%d SCK=GPIO%d 3V3 GND)", c.dt, c.sck);
-        } else if (c.cpn == 0.0f) {
-            snprintf(text[i], sizeof(text[i]), "raw=%ld NOT CALIBRATED (send t, then c%d <grams>)", c.lastRaw, i + 1);
-        } else {
-            snprintf(text[i], sizeof(text[i]), "raw=%ld force=%.3f N", c.lastRaw, c.forceN);
-        }
-    }
-    Serial.printf("[TORQUE] cell1 %s | cell2 %s\n", text[0], text[1]);
-}
-
 float readTorqueNm() {
     bool ok1 = updateCell(0);
     bool ok2 = updateCell(1);
-    printStatus();
     if (!ok1 || !ok2) return 0.0f;
     return TORQUE_SIGN * (cells[0].forceN - cells[1].forceN) * TORQUE_ARM_M;
 }
@@ -228,9 +214,6 @@ static void printRaw() {
     }
 }
 
-<<<<<<< HEAD
-bool torqueRunCommand(char* cmd) {
-=======
 
 bool torqueExecuteCommand(String command, String& message) {
     command.trim(); command.toLowerCase();
@@ -260,20 +243,32 @@ static void runCommand(char* cmd) {
     for (char* p = cmd; *p; p++) {
         if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);   // lower case
     }
->>>>>>> 4e3f177 (Changes)
     if (cmd[0] == 't') {
         if (cmd[1] == '1') tareCell(0);
         else if (cmd[1] == '2') tareCell(1);
         else { tareCell(0); tareCell(1); }
-        return true;
-    }
-    if (cmd[0] == 'c' && (cmd[1] == '1' || cmd[1] == '2') && cmd[2] == ' ') {
+    } else if (cmd[0] == 'c' && (cmd[1] == '1' || cmd[1] == '2') && cmd[2] == ' ') {
         calibrateCell(cmd[1] - '1', (float)atof(cmd + 3));
-        return true;
-    }
-    if (cmd[0] == 'p') {
+    } else if (cmd[0] == 'p') {
         printRaw();
-        return true;
+    } else {
+        Serial.println("[TORQUE] commands: t (zero both), t1 / t2, c1 <grams> / c2 <grams> (with a space), p");
     }
-    return false;
+}
+
+void torqueHandleSerial() {
+    static char buf[24];
+    static size_t len = 0;
+    while (Serial.available()) {
+        char ch = (char)Serial.read();
+        if (ch == '\n' || ch == '\r') {
+            if (len > 0) {
+                buf[len] = 0;
+                len = 0;
+                runCommand(buf);
+            }
+        } else if (len < sizeof(buf) - 1) {
+            buf[len++] = ch;
+        }
+    }
 }

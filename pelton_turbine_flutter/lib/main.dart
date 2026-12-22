@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
-import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:archive/archive.dart';
 import 'package:flutter_libserialport/flutter_libserialport.dart';
@@ -10,83 +9,6 @@ import 'package:flutter_libserialport/flutter_libserialport.dart';
 void main() {
   runApp(const PeltonDashboardApp());
 }
-
-// ======================================================================
-//  SENSOR / UNIT DEFINITIONS
-//  The ESP32 always sends base units: L/min, m/s, RPM, Nm.
-//  Every unit below says which base quantity it uses and how to convert.
-// ======================================================================
-class UnitDef {
-  final String label; // shown in the dropdown and in the file header
-  final String quantity; // key in the live data map
-  final String qName; // human name of the quantity
-  final double factor; // value_in_unit = base_value * factor
-  const UnitDef(this.label, this.quantity, this.qName, this.factor);
-}
-
-class SensorDef {
-  final String id;
-  final String title;
-  final String subtitle;
-  final String? note;
-  final IconData icon;
-  final List<UnitDef> units;
-  const SensorDef({
-    required this.id,
-    required this.title,
-    required this.subtitle,
-    required this.icon,
-    required this.units,
-    this.note,
-  });
-}
-
-const SensorDef kFlowSensor = SensorDef(
-  id: 'flow',
-  title: 'FS400A G1" Flowmeter',
-  subtitle: 'Hall-effect water flow sensor',
-  icon: Icons.water_drop,
-  units: [
-    UnitDef('L/min', 'flow_rate', 'Flow rate', 1.0),
-    UnitDef('L/s', 'flow_rate', 'Flow rate', 1 / 60),
-    UnitDef('m³/h', 'flow_rate', 'Flow rate', 0.06),
-    UnitDef('m³/s', 'flow_rate', 'Flow rate', 1 / 60000),
-    UnitDef('GPM', 'flow_rate', 'Flow rate', 0.264172),
-    UnitDef('m/s', 'velocity', 'Flow velocity', 1.0),
-    UnitDef('cm/s', 'velocity', 'Flow velocity', 100.0),
-    UnitDef('ft/s', 'velocity', 'Flow velocity', 3.28084),
-  ],
-);
-
-const SensorDef kRpmSensor = SensorDef(
-  id: 'rpm',
-  title: 'TCRT5000 Shaft Speed',
-  subtitle: 'Reflective IR sensor',
-  note: 'Not wired yet: shows 0 until the ESP32 firmware sends shaft_rpm.',
-  icon: Icons.autorenew,
-  units: [
-    UnitDef('RPM', 'rpm', 'Shaft speed', 1.0),
-    UnitDef('rev/s', 'rpm', 'Shaft speed', 1 / 60),
-    UnitDef('rad/s', 'rpm', 'Shaft speed', 0.10471975512),
-  ],
-);
-
-const SensorDef kTorqueSensor = SensorDef(
-  id: 'torque',
-  title: 'Torque Meter',
-  subtitle: 'Shaft torque',
-  note: 'Not wired yet: shows 0 until the ESP32 firmware sends torque_nm.',
-  icon: Icons.bolt,
-  units: [
-    UnitDef('Nm', 'torque', 'Torque', 1.0),
-    UnitDef('N·cm', 'torque', 'Torque', 100.0),
-    UnitDef('N·mm', 'torque', 'Torque', 1000.0),
-    UnitDef('kgf·cm', 'torque', 'Torque', 10.19716),
-    UnitDef('lbf·in', 'torque', 'Torque', 8.850746),
-  ],
-);
-
-const List<SensorDef> kSensors = [kFlowSensor, kRpmSensor, kTorqueSensor];
 
 // Where the ESP32 data comes from.
 enum DataSource { wifi, usb }
@@ -112,45 +34,6 @@ class LogRow {
   final double elapsed; // seconds since recording started
   final List<double?> values; // null = no data from the ESP32 at that moment
   LogRow(this.timestamp, this.elapsed, this.values);
-}
-
-// Gives every row its time from the ESP32's own clock (t_ms in each packet),
-// so network jitter or a delayed packet never changes the spacing of the rows.
-class LogClock {
-  DateTime wallStart = DateTime.now();
-  int? _t0;            // ESP32 clock (ms) at the first row
-  int _last = 0;
-  double _carry = 0;   // seconds kept when the ESP32 restarts in the middle
-
-  void reset() {
-    wallStart = DateTime.now();
-    _t0 = null;
-    _last = 0;
-    _carry = 0;
-  }
-
-  double _round(double v) => double.parse(v.toStringAsFixed(3));
-
-  double elapsed(int? tMs) {
-    if (tMs == null) {
-      // Old firmware without t_ms: fall back to this computer's clock.
-      return _round(DateTime.now().difference(wallStart).inMilliseconds / 1000.0);
-    }
-    if (_t0 == null) {
-      _t0 = tMs;
-      wallStart = DateTime.now();
-    }
-    if (tMs < _last) {
-      // The ESP32 restarted: carry on from where we were.
-      _carry += (_last - _t0!) / 1000.0;
-      _t0 = tMs;
-    }
-    _last = tMs;
-    return _round(_carry + (tMs - _t0!) / 1000.0);
-  }
-
-  DateTime wallAt(double elapsedSeconds) =>
-      wallStart.add(Duration(milliseconds: (elapsedSeconds * 1000).round()));
 }
 
 // ======================================================================
@@ -230,7 +113,6 @@ class _WizardScreenState extends State<WizardScreen> {
   String _calibrationStatus = 'Ready to calibrate';
   bool _calibrationBusy = false;
   Timer? _calibrationTimeout;
-
   Future<void> _sendCalibration(String command) async {
     if (!_isConnected || _calibrationBusy || _isRecording) return;
     setState(() { _calibrationBusy = true; _calibrationStatus = 'Waiting for ESP32...'; });
@@ -240,87 +122,72 @@ class _WizardScreenState extends State<WizardScreen> {
         if (port == null || !port.isOpen) throw StateError('USB not connected');
         final bytes = Uint8List.fromList(utf8.encode('$command\n'));
         if (port.write(bytes) != bytes.length) throw StateError('USB write failed');
-        // USB firmware currently reports completion in its serial diagnostic text.
-        _calibrationTimeout?.cancel();
-        _calibrationTimeout = Timer(const Duration(seconds: 7), () {
-          if (mounted && _calibrationBusy) setState(() { _calibrationBusy = false; _calibrationStatus = 'No USB calibration response'; });
-        });
       } else {
         final socket = _udpSocket;
         if (socket == null) throw StateError('Wi-Fi socket unavailable');
         socket.send(utf8.encode(command), InternetAddress('192.168.4.1'), _port);
-        _calibrationTimeout?.cancel();
-        _calibrationTimeout = Timer(const Duration(seconds: 7), () {
-          if (mounted && _calibrationBusy) setState(() { _calibrationBusy = false; _calibrationStatus = 'No calibration response from ESP32'; });
-        });
       }
+      _calibrationTimeout?.cancel();
+      _calibrationTimeout = Timer(const Duration(seconds: 7), () {
+        if (mounted && _calibrationBusy) setState(() { _calibrationBusy = false; _calibrationStatus = 'No calibration response'; });
+      });
     } catch (e) {
       if (mounted) setState(() { _calibrationBusy = false; _calibrationStatus = 'Command failed: $e'; });
     }
   }
-
   void _calibrate(int cell) {
     final input = cell == 1 ? _weight1.text.trim() : _weight2.text.trim();
     final grams = double.tryParse(input);
     if (grams == null || !grams.isFinite || grams <= 0 || grams > 1000000) {
-      setState(() => _calibrationStatus = 'Enter a valid positive weight in grams');
-      return;
+      setState(() => _calibrationStatus = 'Enter a positive weight in grams'); return;
     }
     _sendCalibration('c$cell $grams');
   }
-
-  Widget _torqueCalibration() => Card(
-    child: Padding(
-      padding: const EdgeInsets.all(16),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Text('Torque calibration', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-        const SizedBox(height: 8),
-        const Text('Remove calibration weights before ZERO. Then hang a known weight on each cell separately.'),
-        const SizedBox(height: 8),
-        Wrap(spacing: 8, runSpacing: 8, children: [
-          ElevatedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t') : null, child: const Text('ZERO BOTH')),
-          OutlinedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t1') : null, child: const Text('ZERO CELL 1')),
-          OutlinedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t2') : null, child: const Text('ZERO CELL 2')),
-        ]),
-        for (int cell = 1; cell <= 2; cell++) Padding(
-          padding: const EdgeInsets.only(top: 12),
-          child: Wrap(spacing: 12, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
-            SizedBox(width: 180, child: TextField(
-              controller: cell == 1 ? _weight1 : _weight2,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              decoration: InputDecoration(labelText: 'Cell $cell weight (g)', border: const OutlineInputBorder()),
-            )),
-            ElevatedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _calibrate(cell) : null,
-              child: Text('CALIBRATE CELL $cell')),
-          ]),
-        ),
-        const SizedBox(height: 12),
-        Text(_calibrationStatus, style: const TextStyle(color: Colors.lightBlueAccent)),
+  Widget _torqueCalibration() => Card(child: Padding(
+    padding: const EdgeInsets.all(16),
+    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const Text('Torque calibration', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+      const SizedBox(height: 8),
+      const Text('Remove calibration weights before ZERO. Then hang a known weight on each cell separately.'),
+      const SizedBox(height: 8),
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        ElevatedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t') : null, child: const Text('ZERO BOTH')),
+        OutlinedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t1') : null, child: const Text('ZERO CELL 1')),
+        OutlinedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t2') : null, child: const Text('ZERO CELL 2')),
       ]),
-    ),
-  );
+      for (int cell = 1; cell <= 2; cell++) Padding(padding: const EdgeInsets.only(top: 12), child: Wrap(
+        spacing: 12, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          SizedBox(width: 180, child: TextField(controller: cell == 1 ? _weight1 : _weight2,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: InputDecoration(labelText: 'Cell $cell weight (g)', border: const OutlineInputBorder()))),
+          ElevatedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _calibrate(cell) : null,
+            child: Text('CALIBRATE CELL $cell')),
+        ])),
+      const SizedBox(height: 12),
+      Text(_calibrationStatus, style: const TextStyle(color: Colors.lightBlueAccent)),
+    ]),
+  ));
 
   // --- columns & recording ---
   final List<LogColumn> _columns = [];
   bool _isRecording = false;
-  int _intervalMs = 1000;                   // chosen in "Sample every", sent to the ESP32
+  int _intervalMs = 1000;
   Timer? _uiTimer;
+  Timer? _sampleTimer;
   final Stopwatch _stopwatch = Stopwatch();
-  final LogClock _recClock = LogClock();    // timing of the recorded rows
-
-  // --- link to the ESP32's own interval ---
-  int? _espIntervalMs;                      // what the ESP32 says it is using
-  InternetAddress? _espAddress;             // where its packets come from (for replies over Wi-Fi)
-  DateTime _lastIntervalSend = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime? _recordStart;
   List<String> _recordedHeaders = [];
   final List<LogRow> _rows = [];
 
   // --- table preview (right-hand side of page 2) ---
   PreviewMode _previewMode = PreviewMode.passive;
   static const int _previewMax = 500;          // rows kept in the passive buffer
+  Timer? _previewTimer;
+  final ScrollController _tableHorizontalController = ScrollController();
   final List<LogRow> _previewRows = [];         // passive rows, newest last
   List<LogColumn> _previewCols = [];            // columns the passive rows belong to
-  final LogClock _prevClock = LogClock();       // timing of the passive rows
+  int _previewIndex = 0;                        // passive samples since the last reset
+  DateTime _previewStart = DateTime.now();
 
   bool get _isConnected =>
       _lastPacket != null && DateTime.now().difference(_lastPacket!) < _staleAfter;
@@ -331,23 +198,25 @@ class _WizardScreenState extends State<WizardScreen> {
     _bindSocket();
     // Refreshes the connection status and the record timer twice a second.
     _uiTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
-      if (!mounted) return;
-      _syncIntervalTick();   // keep the ESP32 on the interval chosen in the app
-      setState(() {});
+      if (mounted) setState(() {});
     });
     // USB watchdog: refreshes the port list, detects unplugging, retries.
     _usbTimer = Timer.periodic(const Duration(seconds: 1), (_) => _usbTick());
-    // Passive preview: logs every packet that arrives, all the time.
+    // Passive preview: samples at the chosen frequency all the time.
     _resetPreview();
+    _restartPreviewTimer();
   }
 
   @override
   void dispose() {
-    _calibrationTimeout?.cancel();
+    _tableHorizontalController.dispose();
     _weight1.dispose();
     _weight2.dispose();
+    _calibrationTimeout?.cancel();
     _uiTimer?.cancel();
     _usbTimer?.cancel();
+    _previewTimer?.cancel();
+    _sampleTimer?.cancel();
     _udpSocket?.close();
     _closeUsb();
     for (final c in _columns) {
@@ -375,7 +244,6 @@ class _WizardScreenState extends State<WizardScreen> {
           Datagram? d = socket.receive();
           while (d != null) {
             if (_source == DataSource.wifi) {
-              _espAddress = d.address;
               _parseSensorJson(utf8.decode(d.data, allowMalformed: true));
             }
             d = socket.receive();
@@ -399,9 +267,9 @@ class _WizardScreenState extends State<WizardScreen> {
     final flow = grab('flow_rate_lmin');
     final vel = grab('flow_velocity_ms');
     final tq = grab('torque_nm');
+    final f1 = grab('force1_n');
+    final f2 = grab('force2_n');
     final rpm = grab('shaft_rpm');
-    final espInterval = grab('interval_ms'); // new firmware only
-    final espTimeMs = grab('t_ms');          // ESP32 clock, for exact row timing
     if (!mounted) return;
     setState(() {
       _lastPacket = DateTime.now();
@@ -412,10 +280,9 @@ class _WizardScreenState extends State<WizardScreen> {
       if (flow != null) _live['flow_rate'] = flow;
       if (vel != null) _live['velocity'] = vel;
       if (tq != null) _live['torque'] = tq;
+      if (f1 != null) _live['force1'] = f1;
+      if (f2 != null) _live['force2'] = f2;
       if (rpm != null) _live['rpm'] = rpm;
-      _espIntervalMs = espInterval?.round();
-      // One packet = one fresh reading = one row (passive buffer, plus the recording if it is on).
-      _logReading(espTimeMs?.round());
     });
   }
 
@@ -431,7 +298,6 @@ class _WizardScreenState extends State<WizardScreen> {
     await _closeUsb();
     setState(() {
       _source = next;
-      _espIntervalMs = null;
       _lastPacket = null;
       _bindError = null;
       _usbError = null;
@@ -461,10 +327,9 @@ class _WizardScreenState extends State<WizardScreen> {
 
   void _onSerialLine(String line) {
     final l = line.trim();
-    if (_source == DataSource.usb && l.startsWith('[TORQUE]') && _calibrationBusy) {
-      if (l.contains('zero set:') || l.contains('calibrated:')) {
-        if (mounted) setState(() { _calibrationBusy = false; _calibrationStatus = 'ESP32: $l'; });
-      } else if (l.contains('failed') || l.contains('did not change') || l.contains('usage:')) {
+    if (_source == DataSource.usb && _calibrationBusy && l.startsWith('[TORQUE]')) {
+      if (l.contains('zero set:') || l.contains('calibrated:') || l.contains('failed') || l.contains('did not change')) {
+        _calibrationTimeout?.cancel();
         if (mounted) setState(() { _calibrationBusy = false; _calibrationStatus = 'ESP32: $l'; });
       }
     }
@@ -669,84 +534,33 @@ class _WizardScreenState extends State<WizardScreen> {
   }
 
   // -------------------------------------------------------------- PREVIEW
+  void _restartPreviewTimer() {
+    _previewTimer?.cancel();
+    _previewTimer = Timer.periodic(Duration(milliseconds: _intervalMs), (_) => _previewTick());
+  }
+
   void _resetPreview() {
+    final now = DateTime.now();
     _previewRows.clear();
     _previewCols = List<LogColumn>.of(_columns);
-    _prevClock.reset();
+    _previewIndex = 0;
+    _previewStart = DateTime(now.year, now.month, now.day, now.hour, now.minute, now.second);
   }
 
-  // Called for every packet (inside setState). The ESP32 sends one reading per
-  // interval, so one packet = one fresh reading = one row: no repeated values.
-  void _logReading(int? tMs) {
-    if (_columns.isEmpty) return;
+  // Passive mode: logs into a rolling buffer at the chosen frequency, all the
+  // time, whether or not you are recording. It is never written to a file.
+  void _previewTick() {
+    if (!mounted || _columns.isEmpty || _lastPacket == null) return;
+    final connected = _isConnected;
     final values = _columns
-        .map<double?>((c) => double.parse(_liveValue(c).toStringAsPrecision(6)))
+        .map<double?>((c) => connected ? double.parse(_liveValue(c).toStringAsPrecision(6)) : null)
         .toList();
-
-    // Passive: always logging into a rolling buffer, never saved to a file.
-    final pe = _prevClock.elapsed(tMs);
-    _previewRows.add(LogRow(_fmtTime(_prevClock.wallAt(pe)), pe, values));
-    if (_previewRows.length > _previewMax) _previewRows.removeAt(0);
-
-    // Active: the recording.
-    if (_isRecording) {
-      final re = _recClock.elapsed(tMs);
-      _rows.add(LogRow(_fmtTime(_recClock.wallAt(re)), re, values));
-    }
-  }
-
-  // ------------------------------------------------------- ESP32 INTERVAL
-  // Sends one text line to the ESP32, over whichever link is selected.
-  void _sendToEsp(String line) {
-    final bytes = utf8.encode('$line\n');
-    try {
-      if (_source == DataSource.usb) {
-        final port = _serialPort;
-        if (port != null && port.isOpen) port.write(Uint8List.fromList(bytes));
-      } else {
-        final socket = _udpSocket;
-        if (socket != null) {
-          socket.send(bytes, _espAddress ?? InternetAddress('192.168.4.1'), _port);
-        }
-      }
-    } catch (e) {
-      debugPrint('Could not send "$line" to the ESP32: $e');
-    }
-  }
-
-  // Makes the ESP32 use the interval chosen in "Sample every".
-  void _syncIntervalNow() {
-    if (!_isConnected) return;
-    _lastIntervalSend = DateTime.now();
-    _sendToEsp('interval $_intervalMs');
-  }
-
-  // Runs twice a second. If the ESP32 reports a different interval (after
-  // connecting, after it reboots, or if a packet got lost), send it again.
-  void _syncIntervalTick() {
-    if (!_isConnected || _espIntervalMs == null || _espIntervalMs == _intervalMs) return;
-    if (DateTime.now().difference(_lastIntervalSend) < const Duration(milliseconds: 1000)) return;
-    _syncIntervalNow();
-  }
-
-  Widget _intervalStatus() {
-    if (!_isConnected) return const SizedBox.shrink();
-    String text;
-    Color color;
-    if (_espIntervalMs == null) {
-      text = 'This ESP32 firmware does not report its interval, so "Sample every" cannot control it. Upload the new firmware.';
-      color = Colors.orangeAccent;
-    } else if (_espIntervalMs == _intervalMs) {
-      text = 'ESP32 is sending a reading every $_espIntervalMs ms: every row is one fresh reading.';
-      color = Colors.greenAccent;
-    } else {
-      text = 'Switching the ESP32 from $_espIntervalMs ms to $_intervalMs ms...';
-      color = Colors.orangeAccent;
-    }
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Text(text, style: TextStyle(fontSize: 12, color: color)),
-    );
+    final n = _previewIndex++;
+    final stamp = _previewStart.add(Duration(milliseconds: n * _intervalMs));
+    setState(() {
+      _previewRows.add(LogRow(_fmtTime(stamp), n * _intervalMs / 1000.0, values));
+      if (_previewRows.length > _previewMax) _previewRows.removeAt(0);
+    });
   }
 
   String _fmtNum(double? v) {
@@ -778,22 +592,38 @@ class _WizardScreenState extends State<WizardScreen> {
       );
       if (ok != true) return;
     }
+    final now = DateTime.now();
     setState(() {
       _rows.clear();
       _recordedHeaders = _columns.map((c) => c.header).toList();
-      _recClock.reset();
+      _recordStart = DateTime(now.year, now.month, now.day, now.hour, now.minute, now.second);
       _isRecording = true;
       _previewMode = PreviewMode.active;
     });
     _stopwatch
       ..reset()
       ..start();
-    // From now on every packet from the ESP32 is added as a row (see _logReading).
+    _takeSample();
+    _sampleTimer = Timer.periodic(Duration(milliseconds: _intervalMs), (_) => _takeSample());
   }
 
   void _stopRecording() {
+    _sampleTimer?.cancel();
+    _sampleTimer = null;
     _stopwatch.stop();
     setState(() => _isRecording = false);
+  }
+
+  void _takeSample() {
+    final n = _rows.length;
+    final t = _recordStart!.add(Duration(milliseconds: n * _intervalMs));
+    final connected = _isConnected;
+    final values = _columns
+        .map<double?>((c) => connected ? double.parse(_liveValue(c).toStringAsPrecision(6)) : null)
+        .toList();
+    setState(() {
+      _rows.add(LogRow(_fmtTime(t), n * _intervalMs / 1000.0, values));
+    });
   }
 
   void _clearRows() {
@@ -805,9 +635,10 @@ class _WizardScreenState extends State<WizardScreen> {
 
   String _p2(int v) => v.toString().padLeft(2, '0');
 
-  String _fmtTime(DateTime d) =>
-      '${d.year}-${_p2(d.month)}-${_p2(d.day)} ${_p2(d.hour)}:${_p2(d.minute)}:${_p2(d.second)}'
-      '.${d.millisecond.toString().padLeft(3, '0')}';
+  String _fmtTime(DateTime d) {
+    final base = '${d.year}-${_p2(d.month)}-${_p2(d.day)} ${_p2(d.hour)}:${_p2(d.minute)}:${_p2(d.second)}';
+    return _intervalMs % 1000 == 0 ? base : '$base.${d.millisecond.toString().padLeft(3, '0')}';
+  }
 
   String _fmtDur(Duration d) {
     final h = d.inHours;
@@ -1021,7 +852,7 @@ class _WizardScreenState extends State<WizardScreen> {
     return Scaffold(
       body: LayoutBuilder(
         builder: (context, constraints) {
-          final wide = constraints.maxWidth >= 760;
+          final wide = constraints.maxWidth >= 1050;
           return Column(
             children: [
               Expanded(
@@ -1344,7 +1175,11 @@ class _WizardScreenState extends State<WizardScreen> {
     final left = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-          for (final s in kSensors) ...[_sensorSection(s), if (s.id == 'torque') _torqueCalibration()],
+        _sensorSection(kFlowSensor),
+        _sensorSection(kRpmSensor),
+        _loadCellsSection(),
+        _sensorSection(kTorqueSensor),
+        _torqueCalibration(),
         const SizedBox(height: 4),
         _recordBar(),
         const SizedBox(height: 12),
@@ -1352,7 +1187,7 @@ class _WizardScreenState extends State<WizardScreen> {
     );
     return LayoutBuilder(
       builder: (context, constraints) {
-        if (constraints.maxWidth >= 1000) {
+        if (constraints.maxWidth >= 1050) {
           // Wide window: preview on the side.
           return Row(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1366,7 +1201,7 @@ class _WizardScreenState extends State<WizardScreen> {
         // Narrow window: preview below.
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
-          children: [left, _previewPanel(height: 420)],
+          children: [left, _previewPanel(height: constraints.maxWidth < 520 ? 340 : 420)],
         );
       },
     );
@@ -1470,9 +1305,20 @@ class _WizardScreenState extends State<WizardScreen> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = natural > constraints.maxWidth ? natural : constraints.maxWidth;
-        return SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: SizedBox(
+        return Scrollbar(
+          controller: _tableHorizontalController,
+          thumbVisibility: true,
+          trackVisibility: true,
+          interactive: true,
+          scrollbarOrientation: ScrollbarOrientation.bottom,
+          thickness: 9,
+          radius: const Radius.circular(5),
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 14),
+            child: SingleChildScrollView(
+              controller: _tableHorizontalController,
+              scrollDirection: Axis.horizontal,
+              child: SizedBox(
             width: width,
             child: Column(
               children: [
@@ -1508,11 +1354,31 @@ class _WizardScreenState extends State<WizardScreen> {
                 ),
               ],
             ),
+              ),
+            ),
           ),
         );
       },
     );
   }
+
+  Widget _loadCellsSection() => Card(
+    margin: const EdgeInsets.only(bottom: 12),
+    child: Padding(padding: const EdgeInsets.all(16), child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Row(children: [Icon(Icons.scale, color: Colors.blueAccent), SizedBox(width: 12),
+          Text('Load Cells', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16))]),
+        const Text('Individual HX711 force readings', style: TextStyle(color: Colors.grey, fontSize: 12)),
+        for (final cell in [kLoadCell1, kLoadCell2]) ...[
+          const SizedBox(height: 14),
+          Text(cell.title, style: const TextStyle(fontWeight: FontWeight.w600)),
+          for (final c in _columns.where((c) => c.sensor.id == cell.id).toList()) _columnRow(c),
+          TextButton.icon(onPressed: _isRecording ? null : () => _addColumn(cell),
+            icon: const Icon(Icons.add), label: Text('Add ${cell.title} Column')),
+        ],
+      ]),
+    ),
+  );
 
   Widget _sensorSection(SensorDef s) {
     final cols = _columns.where((c) => c.sensor.id == s.id).toList();
@@ -1642,7 +1508,7 @@ class _WizardScreenState extends State<WizardScreen> {
     String hint;
     Color hintColor = Colors.grey;
     if (_isRecording && !_isConnected) {
-      hint = 'No data from the ESP32 right now: nothing is recorded until it returns.';
+      hint = 'No data from the ESP32 right now: rows are recorded blank until it returns.';
       hintColor = Colors.orangeAccent;
     } else if (!_isRecording && _columns.isEmpty) {
       hint = 'Add at least one column (any sensor) to enable recording.';
@@ -1650,7 +1516,7 @@ class _WizardScreenState extends State<WizardScreen> {
       hint = 'No ESP32 data yet. Go back and check the connection.';
       hintColor = Colors.orangeAccent;
     } else if (!_isRecording && !_isConnected) {
-      hint = 'The ESP32 stopped sending. Nothing is recorded until data returns.';
+      hint = 'The ESP32 stopped sending. You can still record; rows stay blank until data returns.';
       hintColor = Colors.orangeAccent;
     } else {
       hint = '${_rows.length} rows recorded';
@@ -1682,7 +1548,7 @@ class _WizardScreenState extends State<WizardScreen> {
                               _intervalMs = v;
                               _resetPreview();
                             });
-                            _syncIntervalNow();
+                            _restartPreviewTimer();
                           }
                         },
                 ),
@@ -1743,7 +1609,6 @@ class _WizardScreenState extends State<WizardScreen> {
               ],
             ),
             const SizedBox(height: 10),
-            _intervalStatus(),
             Text(hint, style: TextStyle(color: hintColor)),
           ],
         ),

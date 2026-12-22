@@ -28,14 +28,13 @@ void setupTorque();
 // Call every loop. Reads each HX711 whenever it has a new sample ready.
 void torquePoll();
 
-// Runs one command line (already received by main.cpp from USB or Wi-Fi).
-// Returns true if it was a torque command:
+// Call every loop. Listens for commands typed in the serial monitor:
 //   t           zero both cells (no load on them)
 //   t1 / t2     zero one cell
 //   c1 500      calibrate cell 1 with a known 500 g hanging on it
 //   c2 500      calibrate cell 2 the same way (note the SPACE after c1 / c2)
 //   p           print the raw readings of both cells
-bool torqueRunCommand(char* line);
+void torqueHandleSerial();
 
 // Torque in Nm, from the samples since the last call. 0 if a cell is not
 // calibrated or not responding.
