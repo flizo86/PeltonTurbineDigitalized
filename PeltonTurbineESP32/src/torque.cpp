@@ -177,41 +177,43 @@ float readForceN(int cell) {
 }
 
 // ---------------------------------------------------------------- commands
-static void tareCell(int i) {
+static bool tareCell(int i) {
     Cell& c = cells[i];
     double avg;
     if (!averageRaw(c, 10, 3000, &avg)) {
         Serial.printf("[TORQUE] tare cell %d failed: no data from HX711 #%d\n", i + 1, i + 1);
-        return;
+        return false;
     }
     c.offset = (long)llround(avg);
     prefs.putLong(c.keyOffset, c.offset);
     resetCell(c);
     Serial.printf("[TORQUE] cell %d zero set: offset %ld counts\n", i + 1, c.offset);
+    return true;
 }
 
-static void calibrateCell(int i, float grams) {
+static bool calibrateCell(int i, float grams) {
     Cell& c = cells[i];
     if (grams <= 0.0f) {
         Serial.printf("[TORQUE] usage: c%d <grams>, for example c%d 500\n", i + 1, i + 1);
-        return;
+        return false;
     }
     double avg;
     if (!averageRaw(c, 10, 3000, &avg)) {
         Serial.printf("[TORQUE] calibration failed: no data from HX711 #%d\n", i + 1);
-        return;
+        return false;
     }
     double delta = avg - (double)c.offset;
     if (fabs(delta) < 100.0) {
         Serial.printf("[TORQUE] cell %d reading did not change: send t with no load first, then hang the weight and send c%d <grams>\n",
                       i + 1, i + 1);
-        return;
+        return false;
     }
     double newtons = (double)grams / 1000.0 * 9.80665;
     c.cpn = (float)(delta / newtons);
     prefs.putFloat(c.keyCpn, c.cpn);
     resetCell(c);
     Serial.printf("[TORQUE] cell %d calibrated: %.2f counts/N (%.0f g = %.3f N)\n", i + 1, c.cpn, grams, newtons);
+    return true;
 }
 
 static void printRaw() {
@@ -226,7 +228,39 @@ static void printRaw() {
     }
 }
 
+<<<<<<< HEAD
 bool torqueRunCommand(char* cmd) {
+=======
+
+bool torqueExecuteCommand(String command, String& message) {
+    command.trim(); command.toLowerCase();
+    if (command == "t" || command == "t1" || command == "t2") {
+        bool ok = true;
+        if (command != "t2") ok = tareCell(0) && ok;
+        if (command != "t1") ok = tareCell(1) && ok;
+        message = ok ? "Zero completed" : "Zero failed: check HX711 connection";
+        return ok;
+    }
+    if (command.startsWith("c1 ") || command.startsWith("c2 ")) {
+        String weight = command.substring(3); weight.trim();
+        float grams = weight.toFloat();
+        if (grams <= 0 || !isfinite(grams)) {
+            message = "Enter a positive calibration weight in grams"; return false;
+        }
+        int cell = command[1] - '1';
+        bool ok = calibrateCell(cell, grams);
+        message = ok ? "Cell " + String(cell + 1) + " calibrated" :
+                       "Calibration failed: check zero, weight and HX711";
+        return ok;
+    }
+    message = "Unknown calibration command";
+    return false;
+}
+static void runCommand(char* cmd) {
+    for (char* p = cmd; *p; p++) {
+        if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);   // lower case
+    }
+>>>>>>> 4e3f177 (Changes)
     if (cmd[0] == 't') {
         if (cmd[1] == '1') tareCell(0);
         else if (cmd[1] == '2') tareCell(1);

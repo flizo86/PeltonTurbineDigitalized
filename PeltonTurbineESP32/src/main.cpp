@@ -99,8 +99,30 @@ void setup() {
 }
 
 void loop() {
+<<<<<<< HEAD
     torquePoll();        // read both HX711 boards whenever a new sample is ready
     pollCommands();      // interval and calibration commands
+=======
+    torquePoll();            // read both HX711 boards whenever a new sample is ready
+    torqueHandleSerial();    // calibration commands typed in the serial monitor
+    int packetSize = udp.parsePacket();
+    if (packetSize > 0) {
+        char command[64];
+        int n = udp.read(command, sizeof(command) - 1);
+        if (n > 0) {
+            command[n] = 0;
+            IPAddress sender = udp.remoteIP();
+            uint16_t senderPort = udp.remotePort();
+            String message;
+            bool ok = torqueExecuteCommand(String(command), message);
+            String response = String("{\"calibration_ok\":") + (ok ? "true" : "false") +
+                ",\"calibration_message\":\"" + message + "\"}";
+            udp.beginPacket(sender, senderPort);
+            udp.print(response);
+            udp.endPacket();
+        }
+    }
+>>>>>>> 4e3f177 (Changes)
 
     unsigned long now = millis();
     if ((long)(now - nextReportMs) >= 0) {

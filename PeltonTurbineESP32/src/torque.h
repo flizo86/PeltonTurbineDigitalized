@@ -43,3 +43,5 @@ float readTorqueNm();
 
 // Last smoothed force of cell 1 or 2, in newtons (call after readTorqueNm()).
 float readForceN(int cell);
+// Execute a calibration command from USB or Wi-Fi; returns a user-facing result.
+bool torqueExecuteCommand(String command, String& message);

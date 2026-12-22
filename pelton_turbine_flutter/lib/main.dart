@@ -225,6 +225,81 @@ class _WizardScreenState extends State<WizardScreen> {
     'torque': 0.0,
   };
 
+  final TextEditingController _weight1 = TextEditingController(text: '500');
+  final TextEditingController _weight2 = TextEditingController(text: '500');
+  String _calibrationStatus = 'Ready to calibrate';
+  bool _calibrationBusy = false;
+  Timer? _calibrationTimeout;
+
+  Future<void> _sendCalibration(String command) async {
+    if (!_isConnected || _calibrationBusy || _isRecording) return;
+    setState(() { _calibrationBusy = true; _calibrationStatus = 'Waiting for ESP32...'; });
+    try {
+      if (_source == DataSource.usb) {
+        final port = _serialPort;
+        if (port == null || !port.isOpen) throw StateError('USB not connected');
+        final bytes = Uint8List.fromList(utf8.encode('$command\n'));
+        if (port.write(bytes) != bytes.length) throw StateError('USB write failed');
+        // USB firmware currently reports completion in its serial diagnostic text.
+        _calibrationTimeout?.cancel();
+        _calibrationTimeout = Timer(const Duration(seconds: 7), () {
+          if (mounted && _calibrationBusy) setState(() { _calibrationBusy = false; _calibrationStatus = 'No USB calibration response'; });
+        });
+      } else {
+        final socket = _udpSocket;
+        if (socket == null) throw StateError('Wi-Fi socket unavailable');
+        socket.send(utf8.encode(command), InternetAddress('192.168.4.1'), _port);
+        _calibrationTimeout?.cancel();
+        _calibrationTimeout = Timer(const Duration(seconds: 7), () {
+          if (mounted && _calibrationBusy) setState(() { _calibrationBusy = false; _calibrationStatus = 'No calibration response from ESP32'; });
+        });
+      }
+    } catch (e) {
+      if (mounted) setState(() { _calibrationBusy = false; _calibrationStatus = 'Command failed: $e'; });
+    }
+  }
+
+  void _calibrate(int cell) {
+    final input = cell == 1 ? _weight1.text.trim() : _weight2.text.trim();
+    final grams = double.tryParse(input);
+    if (grams == null || !grams.isFinite || grams <= 0 || grams > 1000000) {
+      setState(() => _calibrationStatus = 'Enter a valid positive weight in grams');
+      return;
+    }
+    _sendCalibration('c$cell $grams');
+  }
+
+  Widget _torqueCalibration() => Card(
+    child: Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Text('Torque calibration', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+        const SizedBox(height: 8),
+        const Text('Remove calibration weights before ZERO. Then hang a known weight on each cell separately.'),
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          ElevatedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t') : null, child: const Text('ZERO BOTH')),
+          OutlinedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t1') : null, child: const Text('ZERO CELL 1')),
+          OutlinedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t2') : null, child: const Text('ZERO CELL 2')),
+        ]),
+        for (int cell = 1; cell <= 2; cell++) Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: Wrap(spacing: 12, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+            SizedBox(width: 180, child: TextField(
+              controller: cell == 1 ? _weight1 : _weight2,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: InputDecoration(labelText: 'Cell $cell weight (g)', border: const OutlineInputBorder()),
+            )),
+            ElevatedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _calibrate(cell) : null,
+              child: Text('CALIBRATE CELL $cell')),
+          ]),
+        ),
+        const SizedBox(height: 12),
+        Text(_calibrationStatus, style: const TextStyle(color: Colors.lightBlueAccent)),
+      ]),
+    ),
+  );
+
   // --- columns & recording ---
   final List<LogColumn> _columns = [];
   bool _isRecording = false;
@@ -268,6 +343,9 @@ class _WizardScreenState extends State<WizardScreen> {
 
   @override
   void dispose() {
+    _calibrationTimeout?.cancel();
+    _weight1.dispose();
+    _weight2.dispose();
     _uiTimer?.cancel();
     _usbTimer?.cancel();
     _udpSocket?.close();
@@ -383,6 +461,13 @@ class _WizardScreenState extends State<WizardScreen> {
 
   void _onSerialLine(String line) {
     final l = line.trim();
+    if (_source == DataSource.usb && l.startsWith('[TORQUE]') && _calibrationBusy) {
+      if (l.contains('zero set:') || l.contains('calibrated:')) {
+        if (mounted) setState(() { _calibrationBusy = false; _calibrationStatus = 'ESP32: $l'; });
+      } else if (l.contains('failed') || l.contains('did not change') || l.contains('usage:')) {
+        if (mounted) setState(() { _calibrationBusy = false; _calibrationStatus = 'ESP32: $l'; });
+      }
+    }
     // Ignore the "CPU temperature" text lines and half-received lines.
     if (l.startsWith('{') && l.endsWith('}') && _source == DataSource.usb) {
       _parseSensorJson(l);
@@ -1259,7 +1344,7 @@ class _WizardScreenState extends State<WizardScreen> {
     final left = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        for (final s in kSensors) _sensorSection(s),
+          for (final s in kSensors) ...[_sensorSection(s), if (s.id == 'torque') _torqueCalibration()],
         const SizedBox(height: 4),
         _recordBar(),
         const SizedBox(height: 12),
