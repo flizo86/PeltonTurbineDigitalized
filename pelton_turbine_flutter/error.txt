@@ -1,0 +1,15 @@
+Analyzing pelton_turbine_flutter...                             
+
+   info • 'package:flutter/material.dart' is deprecated and shouldn't be used. Use package:material_ui/material_ui.dart instead. This feature was deprecated after v3.47.0-0.0.pre. Try replacing the use of the deprecated member with the replacement • lib/main.dart:1:1 • deprecated_member_use
+   info • 'package:flutter/material.dart' is deprecated and shouldn't be used. Use package:material_ui/material_ui.dart instead. This feature was deprecated after v3.47.0-0.0.pre. Try replacing the use of the deprecated member with the replacement • lib/models/sensor_models.dart:1:1 • deprecated_member_use
+   info • 'package:flutter/material.dart' is deprecated and shouldn't be used. Use package:material_ui/material_ui.dart instead. This feature was deprecated after v3.47.0-0.0.pre. Try replacing the use of the deprecated member with the replacement • lib/screens/desktop.dart:6:1 • deprecated_member_use
+  error • The await expression can only be used in an async function. Try marking the function body with either 'async' or 'async*' • lib/screens/desktop.dart:219:5 • await_in_wrong_context
+  error • Undefined name '_udpSocket'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:312:5 • undefined_identifier
+warning • The operand can't be 'null', so the condition is always 'false'. Try removing the condition, an enclosing condition, or the whole conditional statement • lib/screens/desktop.dart:773:16 • unnecessary_null_comparison
+warning • Dead code. Try removing the code, or fixing the code before it so that it can be reached • lib/screens/desktop.dart:773:25 • dead_code
+warning • The operand can't be 'null', so the condition is always 'false'. Try removing the condition, an enclosing condition, or the whole conditional statement • lib/screens/desktop.dart:822:16 • unnecessary_null_comparison
+warning • Dead code. Try removing the code, or fixing the code before it so that it can be reached • lib/screens/desktop.dart:822:25 • dead_code
+   info • 'type' is deprecated and shouldn't be used. Has no effect, saveFile() never used it. This parameter will be removed in file_picker v14.0.0. Try replacing the use of the deprecated member with the replacement • lib/screens/desktop.dart:838:9 • deprecated_member_use
+   info • 'allowedExtensions' is deprecated and shouldn't be used. Use saveExtensions in DarwinOptions, WindowsOptions and LinuxOptions instead. This parameter will be removed in v14.0.0. Try replacing the use of the deprecated member with the replacement • lib/screens/desktop.dart:839:9 • deprecated_member_use
+
+11 issues found. (ran in 7.7s)

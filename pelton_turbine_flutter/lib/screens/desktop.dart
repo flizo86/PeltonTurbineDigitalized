@@ -216,7 +216,7 @@ class _WizardScreenState extends State<WizardScreen> {
     _usbTimer?.cancel();
     _previewTimer?.cancel();
     _sampleTimer?.cancel();
-    await _esp32.disconnect();
+    unawaited(_esp32.disconnect());   // dispose() cannot be async
     _closeUsb();
     for (final c in _columns) {
       c.name.dispose();
@@ -309,7 +309,6 @@ class _WizardScreenState extends State<WizardScreen> {
     if (next == _source) return;
     _usbAutoReconnect = false;
     await _esp32.disconnect();
-    _udpSocket = null;
     await _closeUsb();
     setState(() {
       _source = next;
@@ -770,7 +769,6 @@ class _WizardScreenState extends State<WizardScreen> {
     add('xl/worksheets/sheet1.xml', sheetXml);
 
     final zipped = ZipEncoder().encode(archive);
-    if (zipped == null) throw Exception('Could not encode xlsx');
     return Uint8List.fromList(zipped);
   }
 
@@ -819,7 +817,6 @@ class _WizardScreenState extends State<WizardScreen> {
     archive.addFile(ArchiveFile('META-INF/manifest.xml', manifestBytes.length, manifestBytes));
 
     final zipped = ZipEncoder().encode(archive);
-    if (zipped == null) throw Exception('Could not encode ods');
     return Uint8List.fromList(zipped);
   }
 
@@ -835,8 +832,6 @@ class _WizardScreenState extends State<WizardScreen> {
       final resultUri = await FilePicker.saveFile(
         dialogTitle: 'Export Telemetry Log (.$ext)',
         fileName: 'pelton_run_${DateTime.now().millisecondsSinceEpoch}.$ext',
-        type: FileType.custom,
-        allowedExtensions: [ext],
         bytes: bytes,
       );
       if (resultUri == null) return; // dialog cancelled
