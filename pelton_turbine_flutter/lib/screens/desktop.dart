@@ -84,7 +84,7 @@ class _WizardScreenState extends State<WizardScreen> {
 
   // --- live data / connection ---
   DataSource _source = DataSource.wifi;
-  RawDatagramSocket? _udpSocket;
+  final Esp32Service _esp32 = Esp32Service();
   String? _bindError;
 
   // USB (serial) state
@@ -124,9 +124,7 @@ class _WizardScreenState extends State<WizardScreen> {
         final bytes = Uint8List.fromList(utf8.encode('$command\n'));
         if (port.write(bytes) != bytes.length) throw StateError('USB write failed');
       } else {
-        final socket = _udpSocket;
-        if (socket == null) throw StateError('Wi-Fi socket unavailable');
-        socket.send(utf8.encode(command), InternetAddress('192.168.4.1'), _port);
+        _esp32.sendCommand(command);      
       }
       _calibrationTimeout?.cancel();
       _calibrationTimeout = Timer(const Duration(seconds: 7), () {
@@ -218,7 +216,7 @@ class _WizardScreenState extends State<WizardScreen> {
     _usbTimer?.cancel();
     _previewTimer?.cancel();
     _sampleTimer?.cancel();
-    _udpSocket?.close();
+    await _esp32.disconnect();
     _closeUsb();
     for (final c in _columns) {
       c.name.dispose();
@@ -228,64 +226,89 @@ class _WizardScreenState extends State<WizardScreen> {
 
   // ------------------------------------------------------------------ UDP
   Future<void> _bindSocket() async {
-    _udpSocket?.close();
     try {
-      final socket = await RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        _port,
-        reuseAddress: true,
+      await _esp32.connect(
+        onMessage: _handleWifiMessage,
       );
+
       if (_source != DataSource.wifi) {
-        // The user switched to USB while we were binding.
-        socket.close();
+        await _esp32.disconnect();
         return;
       }
-      socket.listen((RawSocketEvent event) {
-        if (event == RawSocketEvent.read) {
-          Datagram? d = socket.receive();
-          while (d != null) {
-            if (_source == DataSource.wifi) {
-              _parseSensorJson(utf8.decode(d.data, allowMalformed: true));
-            }
-            d = socket.receive();
-          }
-        }
-      });
-      _udpSocket = socket;
-      if (mounted) setState(() => _bindError = null);
+
+      if (mounted) {
+        setState(() => _bindError = null);
+      }
     } catch (e) {
-      debugPrint('UDP bind failed: $e');
-      if (mounted) setState(() => _bindError = '$e');
+      debugPrint('UDP connection failed: $e');
+
+      if (mounted) {
+        setState(() => _bindError = '$e');
+      }
     }
   }
 
-    void _parseSensorJson(String rawData) {
-        final readings = Esp32Service.parseSensorData(rawData);
+  void _handleWifiMessage(String message) {
+  if (!mounted || _source != DataSource.wifi) {
+    return;
+  }
 
-     if (readings.isEmpty || !mounted) {
-      return;
+  // Calibration acknowledgment from ESP32.
+  if (message.contains('"calibration_ok"')) {
+    try {
+      final result = jsonDecode(message);
+
+      if (result is Map<String, dynamic>) {
+        _calibrationTimeout?.cancel();
+
+        setState(() {
+          _calibrationBusy = false;
+
+          final success = result['calibration_ok'] == true;
+          final status = success ? 'Success' : 'Failed';
+
+          _calibrationStatus =
+              '$status: ${result['calibration_message']}';
+        });
+      }
+    } catch (e) {
+      debugPrint('Calibration response error: $e');
     }
 
-    setState(() {
-        _lastPacket = DateTime.now();
+    return;
+  }
 
-        if (_source == DataSource.usb) {
-        _usbAttempts = 0;
-        _usbError = null;
-        }
-
-        _live.addAll(readings);
-      }
-    );
+  // Normal sensor measurements.
+  _parseSensorJson(message);
 }
-  // ------------------------------------------------------------ SOURCE / USB
+
+  void _parseSensorJson(String rawData) {
+    final readings = Esp32Service.parseSensorData(rawData);
+
+  if (readings.isEmpty || !mounted) {
+    return;
+  }
+
+  setState(() {
+    _lastPacket = DateTime.now();
+
+    if (_source == DataSource.usb) {
+      _usbAttempts = 0;
+      _usbError = null;
+    }
+
+    _live.addAll(readings);
+  });
+}  
+
+// ------------------------------------------------------------ SOURCE / USB
   String get _sourceLabel =>
       _source == DataSource.wifi ? 'Wi-Fi (UDP)' : 'USB cable (${_selectedPort ?? 'serial'})';
 
   Future<void> _setSource(DataSource next) async {
     if (next == _source) return;
     _usbAutoReconnect = false;
-    _udpSocket?.close();
+    await _esp32.disconnect();
     _udpSocket = null;
     await _closeUsb();
     setState(() {
