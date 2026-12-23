@@ -6,10 +6,11 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:archive/archive.dart';
-import 'package:flutter_libserialport/flutter_libserialport.dart';
 
 import '../models/sensor_models.dart';
+
 import '../services/esp32_service.dart';
+import '../services/usb_serial_service.dart';
 
 // Where the ESP32 data comes from.
 enum DataSource { wifi, usb }
@@ -67,8 +68,6 @@ class WizardScreen extends StatefulWidget {
 class _WizardScreenState extends State<WizardScreen> {
   static const int _port = 5001;
   static const Duration _staleAfter = Duration(seconds: 6);
-  static const Duration _usbStallAfter = Duration(seconds: 5); // open but silent -> retry
-  static const int _usbMaxAttempts = 5;
   static const Color _sidebarColor = Color(0xFF0F4C81);
   static const Map<int, String> _intervals = {
     100: '0.1 s  (10 Hz)',
@@ -88,19 +87,9 @@ class _WizardScreenState extends State<WizardScreen> {
   String? _bindError;
 
   // USB (serial) state
-  List<String> _ports = [];
-  String? _selectedPort;
-  SerialPort? _serialPort;
-  SerialPortReader? _serialReader;
-  StreamSubscription<String>? _serialSub;
+  late final UsbSerialService _usb;
   String? _usbError;
-  bool _usbBusy = false;
-  String? _openPortName;
-  DateTime? _usbOpenedAt;
-  bool _usbAutoReconnect = false; // true after the user pressed Connect
   int _usbAttempts = 0;
-  DateTime _usbNextTry = DateTime.fromMillisecondsSinceEpoch(0);
-  Timer? _usbTimer;
   DateTime? _lastPacket;
   final Map<String, double> _live = {
     'flow_rate': 0.0,
@@ -114,58 +103,108 @@ class _WizardScreenState extends State<WizardScreen> {
   String _calibrationStatus = 'Ready to calibrate';
   bool _calibrationBusy = false;
   Timer? _calibrationTimeout;
+
   Future<void> _sendCalibration(String command) async {
     if (!_isConnected || _calibrationBusy || _isRecording) return;
-    setState(() { _calibrationBusy = true; _calibrationStatus = 'Waiting for ESP32...'; });
+    setState(() {
+      _calibrationBusy = true;
+      _calibrationStatus = 'Waiting for ESP32...';
+    });
     try {
       if (_source == DataSource.usb) {
-        final port = _serialPort;
-        if (port == null || !port.isOpen) throw StateError('USB not connected');
-        final bytes = Uint8List.fromList(utf8.encode('$command\n'));
-        if (port.write(bytes) != bytes.length) throw StateError('USB write failed');
+        _usb.writeLine(command);
       } else {
-        _esp32.sendCommand(command);      
+        _esp32.sendCommand(command);
       }
       _calibrationTimeout?.cancel();
       _calibrationTimeout = Timer(const Duration(seconds: 7), () {
-        if (mounted && _calibrationBusy) setState(() { _calibrationBusy = false; _calibrationStatus = 'No calibration response'; });
+        if (mounted && _calibrationBusy) {
+          setState(() {
+            _calibrationBusy = false;
+            _calibrationStatus = 'No calibration response';
+          });
+        }
       });
     } catch (e) {
-      if (mounted) setState(() { _calibrationBusy = false; _calibrationStatus = 'Command failed: $e'; });
+      if (mounted) {
+        setState(() {
+          _calibrationBusy = false;
+          _calibrationStatus = 'Command failed: $e';
+        });
+      }
     }
   }
+
   void _calibrate(int cell) {
     final input = cell == 1 ? _weight1.text.trim() : _weight2.text.trim();
     final grams = double.tryParse(input);
     if (grams == null || !grams.isFinite || grams <= 0 || grams > 1000000) {
-      setState(() => _calibrationStatus = 'Enter a positive weight in grams'); return;
+      setState(() => _calibrationStatus = 'Enter a positive weight in grams');
+      return;
     }
     _sendCalibration('c$cell $grams');
   }
-  Widget _torqueCalibration() => Card(child: Padding(
-    padding: const EdgeInsets.all(16),
-    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const Text('Torque calibration', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-      const SizedBox(height: 8),
-      const Text('Remove calibration weights before ZERO. Then hang a known weight on each cell separately.'),
-      const SizedBox(height: 8),
-      Wrap(spacing: 8, runSpacing: 8, children: [
-        ElevatedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t') : null, child: const Text('ZERO BOTH')),
-        OutlinedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t1') : null, child: const Text('ZERO CELL 1')),
-        OutlinedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t2') : null, child: const Text('ZERO CELL 2')),
-      ]),
-      for (int cell = 1; cell <= 2; cell++) Padding(padding: const EdgeInsets.only(top: 12), child: Wrap(
-        spacing: 12, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
-          SizedBox(width: 180, child: TextField(controller: cell == 1 ? _weight1 : _weight2,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: InputDecoration(labelText: 'Cell $cell weight (g)', border: const OutlineInputBorder()))),
-          ElevatedButton(onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _calibrate(cell) : null,
-            child: Text('CALIBRATE CELL $cell')),
-        ])),
-      const SizedBox(height: 12),
-      Text(_calibrationStatus, style: const TextStyle(color: Colors.lightBlueAccent)),
-    ]),
-  ));
+
+  Widget _torqueCalibration() => Card(
+    child: Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Torque calibration', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+          const SizedBox(height: 8),
+          const Text('Remove calibration weights before ZERO. Then hang a known weight on each cell separately.'),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ElevatedButton(
+                onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t') : null,
+                child: const Text('ZERO BOTH'),
+              ),
+              OutlinedButton(
+                onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t1') : null,
+                child: const Text('ZERO CELL 1'),
+              ),
+              OutlinedButton(
+                onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t2') : null,
+                child: const Text('ZERO CELL 2'),
+              ),
+            ],
+          ),
+          for (int cell = 1; cell <= 2; cell++)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 180,
+                    child: TextField(
+                      controller: cell == 1 ? _weight1 : _weight2,
+                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                      decoration: InputDecoration(
+                        labelText: 'Cell $cell weight (g)',
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  ElevatedButton(
+                    onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _calibrate(cell) : null,
+                    child: Text('CALIBRATE CELL $cell'),
+                  ),
+                ],
+              ),
+            ),
+          const SizedBox(height: 12),
+          Text(_calibrationStatus, style: const TextStyle(color: Colors.lightBlueAccent)),
+        ],
+      ),
+    ),
+  );
 
   // --- columns & recording ---
   final List<LogColumn> _columns = [];
@@ -194,13 +233,32 @@ class _WizardScreenState extends State<WizardScreen> {
   @override
   void initState() {
     super.initState();
+    _usb = UsbSerialService(
+      onLine: _onSerialLine,
+      onPortsChanged: (_) {
+        if (mounted) setState(() {});
+      },
+      onError: (msg) {
+        if (mounted) setState(() => _usbError = msg);
+      },
+      onDisconnected: (msg) {
+        if (mounted) {
+          setState(() {
+            _lastPacket = null;
+            _usbError = msg;
+          });
+        }
+      },
+      onAttemptChanged: (attempt, _) {
+        if (mounted) setState(() => _usbAttempts = attempt);
+      },
+    );
+    _usb.startWatchdog();
     _bindSocket();
     // Refreshes the connection status and the record timer twice a second.
     _uiTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       if (mounted) setState(() {});
     });
-    // USB watchdog: refreshes the port list, detects unplugging, retries.
-    _usbTimer = Timer.periodic(const Duration(seconds: 1), (_) => _usbTick());
     // Passive preview: samples at the chosen frequency all the time.
     _resetPreview();
     _restartPreviewTimer();
@@ -213,11 +271,10 @@ class _WizardScreenState extends State<WizardScreen> {
     _weight2.dispose();
     _calibrationTimeout?.cancel();
     _uiTimer?.cancel();
-    _usbTimer?.cancel();
     _previewTimer?.cancel();
     _sampleTimer?.cancel();
-    unawaited(_esp32.disconnect());   // dispose() cannot be async
-    _closeUsb();
+    unawaited(_usb.dispose());       // dispose() cannot be async
+    unawaited(_esp32.disconnect());  // dispose() cannot be async
     for (final c in _columns) {
       c.name.dispose();
     }
@@ -249,67 +306,70 @@ class _WizardScreenState extends State<WizardScreen> {
   }
 
   void _handleWifiMessage(String message) {
-  if (!mounted || _source != DataSource.wifi) {
-    return;
-  }
-
-  // Calibration acknowledgment from ESP32.
-  if (message.contains('"calibration_ok"')) {
-    try {
-      final result = jsonDecode(message);
-
-      if (result is Map<String, dynamic>) {
-        _calibrationTimeout?.cancel();
-
-        setState(() {
-          _calibrationBusy = false;
-
-          final success = result['calibration_ok'] == true;
-          final status = success ? 'Success' : 'Failed';
-
-          _calibrationStatus =
-              '$status: ${result['calibration_message']}';
-        });
-      }
-    } catch (e) {
-      debugPrint('Calibration response error: $e');
+    if (!mounted || _source != DataSource.wifi) {
+      return;
     }
 
-    return;
-  }
+    // Calibration acknowledgment from ESP32.
+    if (message.contains('"calibration_ok"')) {
+      try {
+        final result = jsonDecode(message);
 
-  // Normal sensor measurements.
-  _parseSensorJson(message);
-}
+        if (result is Map<String, dynamic>) {
+          _calibrationTimeout?.cancel();
+
+          setState(() {
+            _calibrationBusy = false;
+
+            final success = result['calibration_ok'] == true;
+            final status = success ? 'Success' : 'Failed';
+
+            _calibrationStatus =
+                '$status: ${result['calibration_message']}';
+          });
+        }
+      } catch (e) {
+        debugPrint('Calibration response error: $e');
+      }
+
+      return;
+    }
+
+    // Normal sensor measurements.
+    _parseSensorJson(message);
+  }
 
   void _parseSensorJson(String rawData) {
     final readings = Esp32Service.parseSensorData(rawData);
 
-  if (readings.isEmpty || !mounted) {
-    return;
-  }
-
-  setState(() {
-    _lastPacket = DateTime.now();
-
-    if (_source == DataSource.usb) {
-      _usbAttempts = 0;
-      _usbError = null;
+    if (readings.isEmpty || !mounted) {
+      return;
     }
 
-    _live.addAll(readings);
-  });
-}  
+    if (_source == DataSource.usb) {
+      _usb.notifyDataReceived();
+    }
 
-// ------------------------------------------------------------ SOURCE / USB
+    setState(() {
+      _lastPacket = DateTime.now();
+
+      if (_source == DataSource.usb) {
+        _usbAttempts = 0;
+        _usbError = null;
+      }
+
+      _live.addAll(readings);
+    });
+  }
+
+  // ------------------------------------------------------------ SOURCE / USB
   String get _sourceLabel =>
-      _source == DataSource.wifi ? 'Wi-Fi (UDP)' : 'USB cable (${_selectedPort ?? 'serial'})';
+      _source == DataSource.wifi ? 'Wi-Fi (UDP)' : 'USB cable (${_usb.selectedPort ?? 'serial'})';
 
   Future<void> _setSource(DataSource next) async {
     if (next == _source) return;
-    _usbAutoReconnect = false;
+    await _usb.disconnect();
     await _esp32.disconnect();
-    await _closeUsb();
     setState(() {
       _source = next;
       _lastPacket = null;
@@ -320,22 +380,7 @@ class _WizardScreenState extends State<WizardScreen> {
     if (next == DataSource.wifi) {
       await _bindSocket();
     } else {
-      _refreshPorts();
-    }
-  }
-
-  // Works on Windows (COM3...) and Linux (/dev/ttyUSB0...).
-  void _refreshPorts() {
-    try {
-      final found = List<String>.from(SerialPort.availablePorts)..sort();
-      setState(() {
-        _ports = found;
-        if (!found.contains(_selectedPort)) {
-          _selectedPort = found.isEmpty ? null : found.first;
-        }
-      });
-    } catch (e) {
-      setState(() => _usbError = 'Could not list serial ports: $e');
+      _usb.refreshPorts();
     }
   }
 
@@ -344,182 +389,18 @@ class _WizardScreenState extends State<WizardScreen> {
     if (_source == DataSource.usb && _calibrationBusy && l.startsWith('[TORQUE]')) {
       if (l.contains('zero set:') || l.contains('calibrated:') || l.contains('failed') || l.contains('did not change')) {
         _calibrationTimeout?.cancel();
-        if (mounted) setState(() { _calibrationBusy = false; _calibrationStatus = 'ESP32: $l'; });
+        if (mounted) {
+          setState(() {
+            _calibrationBusy = false;
+            _calibrationStatus = 'ESP32: $l';
+          });
+        }
       }
     }
     // Ignore the "CPU temperature" text lines and half-received lines.
     if (l.startsWith('{') && l.endsWith('}') && _source == DataSource.usb) {
       _parseSensorJson(l);
     }
-  }
-
-  Future<void> _connectUsb({bool auto = false}) async {
-    final name = _selectedPort;
-    if (name == null || _usbBusy) return;
-    // Set busy before any await so the watchdog can never overlap with us.
-    setState(() {
-      _usbBusy = true;
-      if (!auto) {
-        _usbError = null;
-        _usbAttempts = 0;
-        _usbAutoReconnect = true;
-      }
-    });
-    await _closeUsb();
-    if (auto) {
-      // Give the OS a moment to release the port before opening it again.
-      await Future<void>.delayed(const Duration(milliseconds: 300));
-    }
-    SerialPort? port;
-    try {
-      port = SerialPort(name);
-      if (!port.openReadWrite()) {
-        throw Exception('${SerialPort.lastError}');
-      }
-      // DTR/RTS off: on ESP32 boards these two lines are wired to the reset
-      // (EN) and boot (GPIO0) pins, so toggling them can reset the board or
-      // drop it into download mode.
-      final cfg = SerialPortConfig()
-        ..baudRate = 115200 // matches Serial.begin(115200) in the firmware
-        ..bits = 8
-        ..parity = SerialPortParity.none
-        ..stopBits = 1
-        ..rts = SerialPortRts.off
-        ..dtr = SerialPortDtr.off;
-      port.config = cfg;
-      cfg.dispose();
-
-      final reader = SerialPortReader(port);
-      final openedPort = port;
-      _serialPort = port;
-      _serialReader = reader;
-      _openPortName = name;
-      _usbOpenedAt = DateTime.now();
-      _serialSub = reader.stream
-          .cast<List<int>>()
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen(
-        _onSerialLine,
-        onError: (Object e) {
-          if (mounted && identical(_serialPort, openedPort)) {
-            setState(() => _usbError = 'Serial error: $e');
-          }
-        },
-        onDone: () {
-          if (mounted && identical(_serialPort, openedPort)) {
-            setState(() => _usbError ??= 'Serial port closed. Was the USB cable unplugged?');
-          }
-        },
-      );
-    } catch (e) {
-      try {
-        port?.dispose();
-      } catch (_) {}
-      _serialPort = null;
-      _serialReader = null;
-      _openPortName = null;
-      _usbOpenedAt = null;
-      _usbNextTry = DateTime.now().add(const Duration(seconds: 2));
-      var msg = '$e'.replaceFirst('Exception: ', '');
-      msg += '\nTip: close any other program using this port (PlatformIO / Arduino serial monitor).';
-      if (Platform.isLinux && msg.toLowerCase().contains('permission')) {
-        msg += '\nOn Linux add yourself to the group that owns the port (check with ls -l), then log out and back in.';
-        _usbAutoReconnect = false; // retrying cannot fix a permission problem
-      }
-      if (mounted) setState(() => _usbError = msg);
-    } finally {
-      if (mounted) setState(() => _usbBusy = false);
-    }
-  }
-
-  // Runs every second while USB is the selected source.
-  Future<void> _usbTick() async {
-    if (!mounted || _source != DataSource.usb || _usbBusy) return;
-
-    List<String> found;
-    try {
-      found = List<String>.from(SerialPort.availablePorts)..sort();
-    } catch (_) {
-      return;
-    }
-
-    // Keep the port list fresh without pressing refresh.
-    if (found.join(',') != _ports.join(',')) {
-      setState(() {
-        _ports = found;
-        if (_serialPort == null && !found.contains(_selectedPort)) {
-          _selectedPort = found.isEmpty ? null : found.first;
-        }
-      });
-    }
-
-    // 1) Cable pulled while the port was open: release it right away so the
-    //    OS can reuse the same port name (no more USB4, USB5, USB6...).
-    if (_serialPort != null && _openPortName != null && !found.contains(_openPortName)) {
-      await _closeUsb();
-      if (mounted) {
-        setState(() {
-          _lastPacket = null;
-          _usbError = 'USB cable unplugged. Plug it back in and the app reconnects by itself.';
-        });
-      }
-      return;
-    }
-
-    // 2) Port is open but nothing useful arrives (ESP32 stuck in its bootloader,
-    //    or the port was opened at a bad moment): do the "unplug and replug" for you.
-    if (_serialPort != null && _usbOpenedAt != null) {
-      final opened = _usbOpenedAt!;
-      final lastSign = (_lastPacket != null && _lastPacket!.isAfter(opened)) ? _lastPacket! : opened;
-      if (DateTime.now().difference(lastSign) > _usbStallAfter) {
-        if (_usbAttempts < _usbMaxAttempts) {
-          _usbAttempts++;
-          await _connectUsb(auto: true);
-        } else if (_usbError == null && mounted) {
-          setState(() => _usbError = 'The port opens but no data arrives after $_usbMaxAttempts tries. '
-              'Press RST on the ESP32, or try another cable or USB port.');
-        }
-      }
-      return;
-    }
-
-    // 3) Connect / reconnect automatically after the user pressed Connect once.
-    if (_serialPort == null &&
-        _usbAutoReconnect &&
-        _selectedPort != null &&
-        found.contains(_selectedPort) &&
-        DateTime.now().isAfter(_usbNextTry)) {
-      await _connectUsb(auto: true);
-    }
-  }
-
-  Future<void> _closeUsb() async {
-    final sub = _serialSub;
-    final reader = _serialReader;
-    final port = _serialPort;
-    _serialSub = null;
-    _serialReader = null;
-    _serialPort = null;
-    _openPortName = null;
-    _usbOpenedAt = null;
-    try {
-      await sub?.cancel();
-      reader?.close();
-      if (port != null) {
-        if (port.isOpen) port.close();
-        port.dispose();
-      }
-    } catch (e) {
-      debugPrint('Error closing serial port: $e');
-    }
-  }
-
-  Future<void> _disconnectUsb() async {
-    _usbAutoReconnect = false;
-    _usbAttempts = 0;
-    await _closeUsb();
-    if (mounted) setState(() => _lastPacket = null);
   }
 
   // -------------------------------------------------------------- COLUMNS
@@ -1021,19 +902,19 @@ class _WizardScreenState extends State<WizardScreen> {
       title = 'Connected to the ESP32';
       detail = isWifi
           ? 'Receiving data over Wi-Fi on UDP port $_port. Press Next to continue.'
-          : 'Receiving data over USB ($_selectedPort). Press Next to continue.';
+          : 'Receiving data over USB (${_usb.selectedPort}). Press Next to continue.';
     } else if (hasError) {
       title = isWifi ? 'Could not open UDP port $_port' : 'USB connection problem';
       detail = isWifi ? 'Something else may be using the port.' : 'See the message below.';
     } else if (isWifi) {
       title = 'Waiting for the ESP32...';
       detail = 'No data received yet on UDP port $_port.';
-    } else if (_serialPort == null) {
+    } else if (!_usb.isOpen) {
       title = 'Not connected';
       detail = 'Pick the serial port below and press Connect.';
     } else {
       title = 'Waiting for data from USB...';
-      detail = 'The port is open but no data yet (try ${_usbAttempts + 1} of $_usbMaxAttempts). The app retries by itself.';
+      detail = 'The port is open but no data yet (try ${_usbAttempts + 1} of ${UsbSerialService.maxAttempts}). The app retries by itself.';
     }
     final age = _lastPacket == null ? null : DateTime.now().difference(_lastPacket!);
 
@@ -1127,7 +1008,8 @@ class _WizardScreenState extends State<WizardScreen> {
   }
 
   Widget _usbPanel() {
-    final open = _serialPort != null;
+    final open = _usb.isOpen;
+    final ports = _usb.ports;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -1143,27 +1025,40 @@ class _WizardScreenState extends State<WizardScreen> {
               children: [
                 SizedBox(
                   width: 280,
-                  child: _ports.isEmpty
+                  child: ports.isEmpty
                       ? const Text(
                           'No serial ports found. Plug in the ESP32 with a USB data cable, then press refresh.',
                           style: TextStyle(color: Colors.grey),
                         )
                       : DropdownButton<String>(
                           isExpanded: true,
-                          value: _selectedPort,
-                          items: _ports.map((p) => DropdownMenuItem<String>(value: p, child: Text(p))).toList(),
-                          onChanged: open ? null : (p) => setState(() => _selectedPort = p),
+                          value: _usb.selectedPort,
+                          items: ports.map((p) => DropdownMenuItem<String>(value: p, child: Text(p))).toList(),
+                          onChanged: open ? null : (p) => setState(() => _usb.selectPort(p)),
                         ),
                 ),
                 IconButton(
                   tooltip: 'Refresh ports',
                   icon: const Icon(Icons.refresh),
-                  onPressed: open ? null : _refreshPorts,
+                  onPressed: open ? null : _usb.refreshPorts,
                 ),
                 ElevatedButton.icon(
-                  onPressed: (_usbBusy || _isRecording)
+                  onPressed: (_usb.isBusy || _isRecording)
                       ? null
-                      : (open ? _disconnectUsb : (_selectedPort == null ? null : () => _connectUsb())),
+                      : (open
+                          ? () {
+                              unawaited(_usb.disconnect());
+                              setState(() => _lastPacket = null);
+                            }
+                          : (_usb.selectedPort == null
+                              ? null
+                              : () {
+                                  setState(() {
+                                    _usbError = null;
+                                    _usbAttempts = 0;
+                                  });
+                                  unawaited(_usb.connect());
+                                })),
                   icon: Icon(open ? Icons.link_off : Icons.usb),
                   label: Text(open ? 'Disconnect' : 'Connect'),
                 ),
@@ -1329,41 +1224,41 @@ class _WizardScreenState extends State<WizardScreen> {
               controller: _tableHorizontalController,
               scrollDirection: Axis.horizontal,
               child: SizedBox(
-            width: width,
-            child: Column(
-              children: [
-                Row(
+                width: width,
+                child: Column(
                   children: [
-                    cell('Time', wTime, style: headStyle, align: TextAlign.left),
-                    cell('Elapsed (s)', wElapsed, style: headStyle),
-                    for (final h in headers) cell(h, wVal, style: headStyle),
+                    Row(
+                      children: [
+                        cell('Time', wTime, style: headStyle, align: TextAlign.left),
+                        cell('Elapsed (s)', wElapsed, style: headStyle),
+                        for (final h in headers) cell(h, wVal, style: headStyle),
+                      ],
+                    ),
+                    const Divider(height: 1),
+                    Expanded(
+                      child: ListView.builder(
+                        itemCount: count,
+                        itemBuilder: (context, i) {
+                          final r = rows[rows.length - 1 - i];
+                          final time = r.timestamp.length > 11 ? r.timestamp.substring(11) : r.timestamp;
+                          final el = r.elapsed == r.elapsed.roundToDouble()
+                              ? r.elapsed.toStringAsFixed(0)
+                              : r.elapsed.toStringAsFixed(2);
+                          return Container(
+                            color: i.isEven ? Colors.white.withValues(alpha: 0.04) : null,
+                            child: Row(
+                              children: [
+                                cell(time, wTime, align: TextAlign.left),
+                                cell(el, wElapsed),
+                                for (final v in r.values) cell(_fmtNum(v), wVal),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
                   ],
                 ),
-                const Divider(height: 1),
-                Expanded(
-                  child: ListView.builder(
-                    itemCount: count,
-                    itemBuilder: (context, i) {
-                      final r = rows[rows.length - 1 - i];
-                      final time = r.timestamp.length > 11 ? r.timestamp.substring(11) : r.timestamp;
-                      final el = r.elapsed == r.elapsed.roundToDouble()
-                          ? r.elapsed.toStringAsFixed(0)
-                          : r.elapsed.toStringAsFixed(2);
-                      return Container(
-                        color: i.isEven ? Colors.white.withValues(alpha: 0.04) : null,
-                        child: Row(
-                          children: [
-                            cell(time, wTime, align: TextAlign.left),
-                            cell(el, wElapsed),
-                            for (final v in r.values) cell(_fmtNum(v), wVal),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
               ),
             ),
           ),
@@ -1374,19 +1269,31 @@ class _WizardScreenState extends State<WizardScreen> {
 
   Widget _loadCellsSection() => Card(
     margin: const EdgeInsets.only(bottom: 12),
-    child: Padding(padding: const EdgeInsets.all(16), child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Row(children: [Icon(Icons.scale, color: Colors.blueAccent), SizedBox(width: 12),
-          Text('Load Cells', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16))]),
-        const Text('Individual HX711 force readings', style: TextStyle(color: Colors.grey, fontSize: 12)),
-        for (final cell in [kLoadCell1, kLoadCell2]) ...[
-          const SizedBox(height: 14),
-          Text(cell.title, style: const TextStyle(fontWeight: FontWeight.w600)),
-          for (final c in _columns.where((c) => c.sensor.id == cell.id).toList()) _columnRow(c),
-          TextButton.icon(onPressed: _isRecording ? null : () => _addColumn(cell),
-            icon: const Icon(Icons.add), label: Text('Add ${cell.title} Column')),
+    child: Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.scale, color: Colors.blueAccent),
+              SizedBox(width: 12),
+              Text('Load Cells', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            ],
+          ),
+          const Text('Individual HX711 force readings', style: TextStyle(color: Colors.grey, fontSize: 12)),
+          for (final cell in [kLoadCell1, kLoadCell2]) ...[
+            const SizedBox(height: 14),
+            Text(cell.title, style: const TextStyle(fontWeight: FontWeight.w600)),
+            for (final c in _columns.where((c) => c.sensor.id == cell.id).toList()) _columnRow(c),
+            TextButton.icon(
+              onPressed: _isRecording ? null : () => _addColumn(cell),
+              icon: const Icon(Icons.add),
+              label: Text('Add ${cell.title} Column'),
+            ),
+          ],
         ],
-      ]),
+      ),
     ),
   );
 

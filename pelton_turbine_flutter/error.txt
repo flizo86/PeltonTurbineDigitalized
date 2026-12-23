@@ -3,13 +3,71 @@ Analyzing pelton_turbine_flutter...
    info • 'package:flutter/material.dart' is deprecated and shouldn't be used. Use package:material_ui/material_ui.dart instead. This feature was deprecated after v3.47.0-0.0.pre. Try replacing the use of the deprecated member with the replacement • lib/main.dart:1:1 • deprecated_member_use
    info • 'package:flutter/material.dart' is deprecated and shouldn't be used. Use package:material_ui/material_ui.dart instead. This feature was deprecated after v3.47.0-0.0.pre. Try replacing the use of the deprecated member with the replacement • lib/models/sensor_models.dart:1:1 • deprecated_member_use
    info • 'package:flutter/material.dart' is deprecated and shouldn't be used. Use package:material_ui/material_ui.dart instead. This feature was deprecated after v3.47.0-0.0.pre. Try replacing the use of the deprecated member with the replacement • lib/screens/desktop.dart:6:1 • deprecated_member_use
-  error • The await expression can only be used in an async function. Try marking the function body with either 'async' or 'async*' • lib/screens/desktop.dart:219:5 • await_in_wrong_context
-  error • Undefined name '_udpSocket'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:312:5 • undefined_identifier
-warning • The operand can't be 'null', so the condition is always 'false'. Try removing the condition, an enclosing condition, or the whole conditional statement • lib/screens/desktop.dart:773:16 • unnecessary_null_comparison
-warning • Dead code. Try removing the code, or fixing the code before it so that it can be reached • lib/screens/desktop.dart:773:25 • dead_code
-warning • The operand can't be 'null', so the condition is always 'false'. Try removing the condition, an enclosing condition, or the whole conditional statement • lib/screens/desktop.dart:822:16 • unnecessary_null_comparison
-warning • Dead code. Try removing the code, or fixing the code before it so that it can be reached • lib/screens/desktop.dart:822:25 • dead_code
-   info • 'type' is deprecated and shouldn't be used. Has no effect, saveFile() never used it. This parameter will be removed in file_picker v14.0.0. Try replacing the use of the deprecated member with the replacement • lib/screens/desktop.dart:838:9 • deprecated_member_use
-   info • 'allowedExtensions' is deprecated and shouldn't be used. Use saveExtensions in DarwinOptions, WindowsOptions and LinuxOptions instead. This parameter will be removed in v14.0.0. Try replacing the use of the deprecated member with the replacement • lib/screens/desktop.dart:839:9 • deprecated_member_use
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:116:22 • undefined_identifier
+  error • Undefined name '_selectedPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:404:18 • undefined_identifier
+  error • Undefined name '_usbBusy'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:405:25 • undefined_identifier
+  error • Undefined name '_usbBusy'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:408:7 • undefined_identifier
+  error • Undefined name '_usbAutoReconnect'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:412:9 • undefined_identifier
+  error • Undefined class 'SerialPort'. Try changing the name to the name of an existing class, or creating a class with the name 'SerialPort' • lib/screens/desktop.dart:420:5 • undefined_class
+  error • The method 'SerialPort' isn't defined for the type '_WizardScreenState'. Try correcting the name to the name of an existing method, or defining a method named 'SerialPort' • lib/screens/desktop.dart:422:14 • undefined_method
+  error • Undefined name 'SerialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:424:28 • undefined_identifier
+  error • The method 'SerialPortConfig' isn't defined for the type '_WizardScreenState'. Try correcting the name to the name of an existing method, or defining a method named 'SerialPortConfig' • lib/screens/desktop.dart:429:19 • undefined_method
+  error • Undefined name 'SerialPortParity'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:432:20 • undefined_identifier
+  error • Undefined name 'SerialPortRts'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:434:17 • undefined_identifier
+  error • Undefined name 'SerialPortDtr'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:435:17 • undefined_identifier
+  error • The method 'SerialPortReader' isn't defined for the type '_WizardScreenState'. Try correcting the name to the name of an existing method, or defining a method named 'SerialPortReader' • lib/screens/desktop.dart:439:22 • undefined_method
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:441:7 • undefined_identifier
+  error • Undefined name '_serialReader'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:442:7 • undefined_identifier
+  error • Undefined name '_openPortName'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:443:7 • undefined_identifier
+  error • Undefined name '_usbOpenedAt'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:444:7 • undefined_identifier
+  error • Undefined name '_serialSub'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:445:7 • undefined_identifier
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:452:36 • undefined_identifier
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:457:36 • undefined_identifier
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:466:7 • undefined_identifier
+  error • Undefined name '_serialReader'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:467:7 • undefined_identifier
+  error • Undefined name '_openPortName'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:468:7 • undefined_identifier
+  error • Undefined name '_usbOpenedAt'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:469:7 • undefined_identifier
+  error • Undefined name '_usbNextTry'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:470:7 • undefined_identifier
+  error • Undefined name '_usbAutoReconnect'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:475:9 • undefined_identifier
+  error • Undefined name '_usbBusy'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:479:35 • undefined_identifier
+warning • The declaration '_usbTick' isn't referenced. Try removing the declaration of '_usbTick' • lib/screens/desktop.dart:484:16 • unused_element
+  error • Undefined name '_usbBusy'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:485:50 • undefined_identifier
+  error • Undefined name 'SerialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:489:33 • undefined_identifier
+  error • Undefined name '_ports'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:495:28 • undefined_identifier
+  error • Undefined name '_ports'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:497:9 • undefined_identifier
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:498:13 • undefined_identifier
+  error • Undefined name '_selectedPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:498:52 • undefined_identifier
+  error • Undefined name '_selectedPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:499:11 • undefined_identifier
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:506:9 • undefined_identifier
+  error • Undefined name '_openPortName'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:506:32 • undefined_identifier
+  error • Undefined name '_openPortName'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:506:73 • undefined_identifier
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:519:9 • undefined_identifier
+  error • Undefined name '_usbOpenedAt'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:519:32 • undefined_identifier
+  error • Undefined name '_usbOpenedAt'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:520:22 • undefined_identifier
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:535:9 • undefined_identifier
+  error • Undefined name '_usbAutoReconnect'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:536:9 • undefined_identifier
+  error • Undefined name '_selectedPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:537:9 • undefined_identifier
+  error • Undefined name '_selectedPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:538:24 • undefined_identifier
+  error • Undefined name '_usbNextTry'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:539:32 • undefined_identifier
+  error • Undefined name '_serialSub'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:545:17 • undefined_identifier
+  error • Undefined name '_serialReader'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:546:20 • undefined_identifier
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:547:18 • undefined_identifier
+  error • Undefined name '_serialSub'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:548:5 • undefined_identifier
+  error • Undefined name '_serialReader'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:549:5 • undefined_identifier
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:550:5 • undefined_identifier
+  error • Undefined name '_openPortName'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:551:5 • undefined_identifier
+  error • Undefined name '_usbOpenedAt'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:552:5 • undefined_identifier
+  error • Undefined name '_usbAutoReconnect'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:566:5 • undefined_identifier
+  error • Undefined name '_selectedPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:1071:40 • undefined_identifier
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:1078:16 • undefined_identifier
+  error • Undefined name '_serialPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:1177:18 • undefined_identifier
+  error • Undefined name '_ports'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:1193:26 • undefined_identifier
+  error • Undefined name '_selectedPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:1200:34 • undefined_identifier
+  error • Undefined name '_ports'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:1201:34 • undefined_identifier
+  error • Undefined name '_selectedPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:1202:74 • undefined_identifier
+  error • Undefined name '_refreshPorts'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:1208:44 • undefined_identifier
+  error • Undefined name '_usbBusy'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:1211:31 • undefined_identifier
+  error • Undefined name '_selectedPort'. Try correcting the name to one that is defined, or defining the name • lib/screens/desktop.dart:1213:51 • undefined_identifier
+   info • The import of 'dart:typed_data' is unnecessary because all of the used elements are also provided by the import of 'package:flutter/foundation.dart'. Try removing the import directive • lib/services/usb_serial_service.dart:4:8 • unnecessary_import
 
-11 issues found. (ran in 7.7s)
+69 issues found. (ran in 4.7s)
