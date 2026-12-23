@@ -1,4 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Required for ESP32 Wi-Fi communication -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:label="pelton_turbine_flutter"
         android:name="${applicationName}"
