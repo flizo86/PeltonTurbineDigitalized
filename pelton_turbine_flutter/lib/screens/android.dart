@@ -10,6 +10,14 @@ import '../models/sensor_models.dart';
 
 import '../services/esp32_service.dart';
 
+// Status colors that stay readable on both a light and a dark background.
+extension ThemeColors on BuildContext {
+  bool get isDarkMode => Theme.of(this).brightness == Brightness.dark;
+  Color get okColor => isDarkMode ? Colors.greenAccent : Colors.green.shade800;
+  Color get warnColor => isDarkMode ? Colors.orangeAccent : Colors.orange.shade900;
+  Color get headingColor => isDarkMode ? Colors.lightBlueAccent : Colors.blue.shade800;
+}
+
 // Where the ESP32 data comes from.
 enum DataSource { wifi, usb }
 
@@ -47,7 +55,13 @@ class AndroidDashboardApp extends StatelessWidget {
     return MaterialApp(
       title: 'Pelton Turbine Rig Wizard',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark().copyWith(
+      themeMode: ThemeMode.system, // follows the phone: light or dark
+      theme: ThemeData(
+        useMaterial3: true,
+        colorSchemeSeed: const Color(0xFF0F4C81),
+        brightness: Brightness.light,
+      ),
+      darkTheme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: const Color(0xFF121212),
         cardTheme: const CardThemeData(color: Color(0xFF1E1E1E)),
       ),
@@ -195,7 +209,7 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
               ),
             ),
           const SizedBox(height: 12),
-          Text(_calibrationStatus, style: const TextStyle(color: Colors.lightBlueAccent)),
+          Text(_calibrationStatus, style: TextStyle(color: context.headingColor)),
         ],
       ),
     ),
@@ -789,7 +803,7 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
         children: [
           Text(
             title,
-            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.lightBlueAccent),
+            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: context.headingColor),
           ),
           const SizedBox(height: 2),
           Text(subtitle, style: const TextStyle(color: Colors.grey)),
@@ -806,7 +820,7 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
 
   Widget _bottomBar() {
     return Container(
-      color: const Color(0xFF1A1A1A),
+      color: Theme.of(context).colorScheme.surfaceContainer,
       padding: const EdgeInsets.all(12),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.end,
@@ -979,7 +993,7 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
   // Newest row on top, so you never have to scroll to see the latest values.
   Widget _previewTable(List<String> headers, List<LogRow> rows) {
     const double wTime = 100, wElapsed = 80, wVal = 120;
-    const headStyle = TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.lightBlueAccent);
+    final headStyle = TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: context.headingColor);
     const bodyStyle = TextStyle(fontSize: 12, fontFeatures: [FontFeature.tabularFigures()]);
 
     Widget cell(String t, double w, {TextStyle style = bodyStyle, TextAlign align = TextAlign.right}) {
@@ -1033,7 +1047,7 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
                               ? r.elapsed.toStringAsFixed(0)
                               : r.elapsed.toStringAsFixed(2);
                           return Container(
-                            color: i.isEven ? Colors.white.withValues(alpha: 0.04) : null,
+                            color: i.isEven ? Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.05) : null,
                             child: Row(
                               children: [
                                 cell(time, wTime, align: TextAlign.left),
@@ -1112,7 +1126,7 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
             if (s.note != null)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
-                child: Text(s.note!, style: const TextStyle(fontSize: 12, color: Colors.orangeAccent)),
+                child: Text(s.note!, style: TextStyle(fontSize: 12, color: context.warnColor)),
               ),
             const SizedBox(height: 8),
             if (cols.isEmpty)
@@ -1190,7 +1204,7 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
               alignment: Alignment.centerRight,
               child: Text(
                 _fmtLive(c),
-                style: const TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold),
+                style: TextStyle(color: context.okColor, fontWeight: FontWeight.bold),
               ),
             ),
           ),
@@ -1214,21 +1228,24 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
     Color hintColor = Colors.grey;
     if (_isRecording && !_isConnected) {
       hint = 'No data from the ESP32 right now: rows are recorded blank until it returns.';
-      hintColor = Colors.orangeAccent;
+      hintColor = context.warnColor;
     } else if (!_isRecording && _columns.isEmpty) {
       hint = 'Add at least one column (any sensor) to enable recording.';
     } else if (!_isRecording && _lastPacket == null) {
       hint = 'No ESP32 data yet. Go back and check the connection.';
-      hintColor = Colors.orangeAccent;
+      hintColor = context.warnColor;
     } else if (!_isRecording && !_isConnected) {
       hint = 'The ESP32 stopped sending. You can still record; rows stay blank until data returns.';
-      hintColor = Colors.orangeAccent;
+      hintColor = context.warnColor;
     } else {
       hint = '${_rows.length} rows recorded';
     }
 
+    final cs = Theme.of(context).colorScheme;
+    final chipFg = canExport ? cs.onPrimary : cs.onSurface.withValues(alpha: 0.38);
+
     return Card(
-      color: const Color(0xFF161616),
+      color: cs.surfaceContainer,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -1292,16 +1309,16 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                     decoration: BoxDecoration(
-                      color: canExport ? Colors.blueGrey.shade700 : Colors.grey.shade800,
+                      color: canExport ? cs.primary : cs.onSurface.withValues(alpha: 0.12),
                       borderRadius: BorderRadius.circular(20),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(Icons.save_as, color: canExport ? Colors.white : Colors.grey),
+                        Icon(Icons.save_as, color: chipFg),
                         const SizedBox(width: 8),
-                        Text('Export As...', style: TextStyle(color: canExport ? Colors.white : Colors.grey)),
-                        Icon(Icons.arrow_drop_down, color: canExport ? Colors.white : Colors.grey),
+                        Text('Export As...', style: TextStyle(color: chipFg)),
+                        Icon(Icons.arrow_drop_down, color: chipFg),
                       ],
                     ),
                   ),
