@@ -1,190 +1,1132 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:archive/archive.dart';
+
+import '../models/sensor_models.dart';
 
 import '../services/esp32_service.dart';
+
+// Where the ESP32 data comes from.
+enum DataSource { wifi, usb }
+
+// Table preview: passive = rolling live log, active = the recording.
+enum PreviewMode { passive, active }
+
+// One column the user adds: a name + a unit, tied to one sensor.
+class LogColumn {
+  final SensorDef sensor;
+  final TextEditingController name = TextEditingController();
+  UnitDef unit;
+  LogColumn(this.sensor) : unit = sensor.units.first;
+
+  String get header {
+    final n = name.text.trim();
+    return '${n.isEmpty ? unit.qName : n} (${unit.label})';
+  }
+}
+
+class LogRow {
+  final String timestamp;
+  final double elapsed; // seconds since recording started
+  final List<double?> values; // null = no data from the ESP32 at that moment
+  LogRow(this.timestamp, this.elapsed, this.values);
+}
+
+// ======================================================================
+//  APP
+// ======================================================================
+class AndroidDashboardApp extends StatelessWidget {
+  const AndroidDashboardApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Pelton Turbine Rig Wizard',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData.dark().copyWith(
+        scaffoldBackgroundColor: const Color(0xFF121212),
+        cardTheme: const CardThemeData(color: Color(0xFF1E1E1E)),
+      ),
+      home: const AndroidDashboard(),
+    );
+  }
+}
 
 class AndroidDashboard extends StatefulWidget {
   const AndroidDashboard({super.key});
 
   @override
-  State<AndroidDashboard> createState() =>
-      _AndroidDashboardState();
+  State<AndroidDashboard> createState() => _AndroidDashboardState();
 }
 
 class _AndroidDashboardState extends State<AndroidDashboard> {
-  int _selectedPage = 0;
+  static const int _port = 5001;
+  static const Duration _staleAfter = Duration(seconds: 6);
+  static const Color _sidebarColor = Color(0xFF0F4C81);
+  static const Map<int, String> _intervals = {
+    100: '0.1 s  (10 Hz)',
+    200: '0.2 s  (5 Hz)',
+    250: '0.25 s  (4 Hz)',
+    500: '0.5 s  (2 Hz)',
+    1000: '1 s  (1 Hz)',
+    2000: '2 s  (0.5 Hz)',
+    5000: '5 s  (0.2 Hz)',
+  };
 
-    final Esp32Service _esp32 = Esp32Service();
+  int _page = 0; // 0 = connect, 1 = sensors & record
 
-    final Map<String, double> _live = {};
+  // --- live data / connection ---
+  DataSource _source = DataSource.wifi;
+  final Esp32Service _esp32 = Esp32Service();
+  String? _bindError;
 
-    bool _connected = false;
-    String _connectionStatus = 'Waiting for ESP32...';
-    DateTime? _lastPacket;
+  // USB (serial) state
+  DateTime? _lastPacket;
+  final Map<String, double> _live = {
+    'flow_rate': 0.0,
+    'velocity': 0.0,
+    'rpm': 0.0,
+    'torque': 0.0,
+  };
 
-    final List<String> _titles = [
-    'Dashboard',
-    'Calibration',
-    'Recording',
-    'Connection',
-  ];
+  final TextEditingController _weight1 = TextEditingController(text: '500');
+  final TextEditingController _weight2 = TextEditingController(text: '500');
+  String _calibrationStatus = 'Ready to calibrate';
+  bool _calibrationBusy = false;
+  Timer? _calibrationTimeout;
 
-@override
-void initState() {
-  super.initState();
-  _connectEsp32();
-}
-
-Future<void> _connectEsp32() async {
-  try {
-    await _esp32.connect(
-      onMessage: (message) {
-        final readings = Esp32Service.parseSensorData(message);
-
-        if (readings.isEmpty || !mounted) return;
-
+  Future<void> _sendCalibration(String command) async {
+    if (!_isConnected || _calibrationBusy || _isRecording) return;
+    setState(() {
+      _calibrationBusy = true;
+      _calibrationStatus = 'Waiting for ESP32...';
+    });
+    try {
+      if (_source == DataSource.usb) {
+        throw StateError('Android USB-C OTG support is not connected yet');
+      } else {
+        _esp32.sendCommand(command);
+      }
+      _calibrationTimeout?.cancel();
+      _calibrationTimeout = Timer(const Duration(seconds: 7), () {
+        if (mounted && _calibrationBusy) {
+          setState(() {
+            _calibrationBusy = false;
+            _calibrationStatus = 'No calibration response';
+          });
+        }
+      });
+    } catch (e) {
+      if (mounted) {
         setState(() {
-          _live.addAll(readings);
-          _lastPacket = DateTime.now();
-          _connected = true;
-          _connectionStatus = 'Receiving ESP32 data';
+          _calibrationBusy = false;
+          _calibrationStatus = 'Command failed: $e';
         });
-      },
-    );
-  } catch (e) {
-    if (!mounted) return;
+      }
+    }
+  }
+
+  void _calibrate(int cell) {
+    final input = cell == 1 ? _weight1.text.trim() : _weight2.text.trim();
+    final grams = double.tryParse(input);
+    if (grams == null || !grams.isFinite || grams <= 0 || grams > 1000000) {
+      setState(() => _calibrationStatus = 'Enter a positive weight in grams');
+      return;
+    }
+    _sendCalibration('c$cell $grams');
+  }
+
+  Widget _torqueCalibration() => Card(
+    child: Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Torque calibration', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+          const SizedBox(height: 8),
+          const Text('Remove calibration weights before ZERO. Then hang a known weight on each cell separately.'),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ElevatedButton(
+                onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t') : null,
+                child: const Text('ZERO BOTH'),
+              ),
+              OutlinedButton(
+                onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t1') : null,
+                child: const Text('ZERO CELL 1'),
+              ),
+              OutlinedButton(
+                onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _sendCalibration('t2') : null,
+                child: const Text('ZERO CELL 2'),
+              ),
+            ],
+          ),
+          for (int cell = 1; cell <= 2; cell++)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 180,
+                    child: TextField(
+                      controller: cell == 1 ? _weight1 : _weight2,
+                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                      decoration: InputDecoration(
+                        labelText: 'Cell $cell weight (g)',
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  ElevatedButton(
+                    onPressed: _isConnected && !_calibrationBusy && !_isRecording ? () => _calibrate(cell) : null,
+                    child: Text('CALIBRATE CELL $cell'),
+                  ),
+                ],
+              ),
+            ),
+          const SizedBox(height: 12),
+          Text(_calibrationStatus, style: const TextStyle(color: Colors.lightBlueAccent)),
+        ],
+      ),
+    ),
+  );
+
+  // --- columns & recording ---
+  final List<LogColumn> _columns = [];
+  bool _isRecording = false;
+  int _intervalMs = 1000;
+  Timer? _uiTimer;
+  Timer? _sampleTimer;
+  final Stopwatch _stopwatch = Stopwatch();
+  DateTime? _recordStart;
+  List<String> _recordedHeaders = [];
+  final List<LogRow> _rows = [];
+
+  // --- table preview (right-hand side of page 2) ---
+  PreviewMode _previewMode = PreviewMode.passive;
+  static const int _previewMax = 500;          // rows kept in the passive buffer
+  Timer? _previewTimer;
+  final ScrollController _tableHorizontalController = ScrollController();
+  final List<LogRow> _previewRows = [];         // passive rows, newest last
+  List<LogColumn> _previewCols = [];            // columns the passive rows belong to
+  int _previewIndex = 0;                        // passive samples since the last reset
+  DateTime _previewStart = DateTime.now();
+
+  bool get _isConnected =>
+      _source == DataSource.wifi && _lastPacket != null && DateTime.now().difference(_lastPacket!) < _staleAfter;
+
+  @override
+  void initState() {
+    super.initState();
+    _bindSocket();
+    // Refreshes the connection status and the record timer twice a second.
+    _uiTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (mounted) setState(() {});
+    });
+    // Passive preview: samples at the chosen frequency all the time.
+    _resetPreview();
+    _restartPreviewTimer();
+  }
+
+  @override
+  void dispose() {
+    _tableHorizontalController.dispose();
+    _weight1.dispose();
+    _weight2.dispose();
+    _calibrationTimeout?.cancel();
+    _uiTimer?.cancel();
+    _previewTimer?.cancel();
+    _sampleTimer?.cancel();
+    unawaited(_esp32.disconnect());  // dispose() cannot be async
+    for (final c in _columns) {
+      c.name.dispose();
+    }
+    super.dispose();
+  }
+
+  // ------------------------------------------------------------------ UDP
+  Future<void> _bindSocket() async {
+    if (_source != DataSource.wifi) return;
+    try {
+      await _esp32.connect(
+        onMessage: _handleWifiMessage,
+      );
+
+      if (_source != DataSource.wifi) {
+        await _esp32.disconnect();
+        return;
+      }
+
+      if (mounted) {
+        setState(() => _bindError = null);
+      }
+    } catch (e) {
+      debugPrint('UDP connection failed: $e');
+
+      if (mounted) {
+        setState(() => _bindError = '$e');
+      }
+    }
+  }
+
+  void _handleWifiMessage(String message) {
+    if (!mounted || _source != DataSource.wifi) {
+      return;
+    }
+
+    // Calibration acknowledgment from ESP32.
+    if (message.contains('"calibration_ok"')) {
+      try {
+        final result = jsonDecode(message);
+
+        if (result is Map<String, dynamic>) {
+          _calibrationTimeout?.cancel();
+
+          setState(() {
+            _calibrationBusy = false;
+
+            final success = result['calibration_ok'] == true;
+            final status = success ? 'Success' : 'Failed';
+
+            _calibrationStatus =
+                '$status: ${result['calibration_message']}';
+          });
+        }
+      } catch (e) {
+        debugPrint('Calibration response error: $e');
+      }
+
+      return;
+    }
+
+    // Normal sensor measurements.
+    _parseSensorJson(message);
+  }
+
+  void _parseSensorJson(String rawData) {
+    final readings = Esp32Service.parseSensorData(rawData);
+
+    if (readings.isEmpty || !mounted) {
+      return;
+    }
+
 
     setState(() {
-      _connected = false;
-      _connectionStatus = 'Connection failed: $e';
+      _lastPacket = DateTime.now();
+
+
+      _live.addAll(readings);
     });
   }
-}
 
-@override
-void dispose() {
-  _esp32.disconnect();
-  super.dispose();
-}
-
-String _reading(String key) {
-  final value = _live[key];
-
-  if (!_connected || value == null) {
-    return '--';
+  // ------------------------------------------------------------ SOURCE / USB
+  String get _sourceLabel => _source == DataSource.wifi ? 'Wi-Fi (UDP)' : 'USB-C OTG';
+  Future<void> _setSource(DataSource next) async {
+    if (next == _source || _isRecording) return;
+    await _esp32.disconnect();
+    if (!mounted) return;
+    setState(() {
+      _source = next;
+      _lastPacket = null;
+      _bindError = null;
+      _live.clear();
+    });
+    if (next == DataSource.wifi) await _bindSocket();
   }
 
-  return value.toStringAsFixed(3);
-}
+  // -------------------------------------------------------------- COLUMNS
+  void _addColumn(SensorDef sensor) {
+    setState(() {
+      _columns.add(LogColumn(sensor));
+      _resetPreview();
+    });
+  }
 
+  void _removeColumn(LogColumn c) {
+    setState(() {
+      _columns.remove(c);
+      _resetPreview();
+    });
+    c.name.dispose();
+  }
+
+  double _liveValue(LogColumn c) => (_live[c.unit.quantity] ?? 0.0) * c.unit.factor;
+
+  // Live value text. Shaft speed gets more digits so 1103.40 is not shown as 1103.
+  String _fmtLive(LogColumn c) {
+    if (!_isConnected) return '-- ${c.unit.label}';
+    final digits = c.unit.quantity == 'rpm' ? 6 : 4; // significant digits
+    return '${_liveValue(c).toStringAsPrecision(digits)} ${c.unit.label}';
+  }
+
+  // -------------------------------------------------------------- PREVIEW
+  void _restartPreviewTimer() {
+    _previewTimer?.cancel();
+    _previewTimer = Timer.periodic(Duration(milliseconds: _intervalMs), (_) => _previewTick());
+  }
+
+  void _resetPreview() {
+    final now = DateTime.now();
+    _previewRows.clear();
+    _previewCols = List<LogColumn>.of(_columns);
+    _previewIndex = 0;
+    _previewStart = DateTime(now.year, now.month, now.day, now.hour, now.minute, now.second);
+  }
+
+  // Passive mode: logs into a rolling buffer at the chosen frequency, all the
+  // time, whether or not you are recording. It is never written to a file.
+  void _previewTick() {
+    if (!mounted || _columns.isEmpty || _lastPacket == null) return;
+    final connected = _isConnected;
+    final values = _columns
+        .map<double?>((c) => connected ? double.parse(_liveValue(c).toStringAsPrecision(6)) : null)
+        .toList();
+    final n = _previewIndex++;
+    final stamp = _previewStart.add(Duration(milliseconds: n * _intervalMs));
+    setState(() {
+      _previewRows.add(LogRow(_fmtTime(stamp), n * _intervalMs / 1000.0, values));
+      if (_previewRows.length > _previewMax) _previewRows.removeAt(0);
+    });
+  }
+
+  String _fmtNum(double? v) {
+    if (v == null) return '—';
+    return v.abs() >= 100 ? v.toStringAsFixed(2) : v.toStringAsPrecision(5);
+  }
+
+  // ------------------------------------------------------------ RECORDING
+  Future<void> _toggleRecording() async {
+    if (_isRecording) {
+      _stopRecording();
+    } else {
+      await _startRecording();
+    }
+  }
+
+  Future<void> _startRecording() async {
+    if (_rows.isNotEmpty) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Discard previous recording?'),
+          content: Text('${_rows.length} rows are still in memory. Starting a new recording will replace them.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Discard & record')),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    final now = DateTime.now();
+    setState(() {
+      _rows.clear();
+      _recordedHeaders = _columns.map((c) => c.header).toList();
+      _recordStart = DateTime(now.year, now.month, now.day, now.hour, now.minute, now.second);
+      _isRecording = true;
+      _previewMode = PreviewMode.active;
+    });
+    _stopwatch
+      ..reset()
+      ..start();
+    _takeSample();
+    _sampleTimer = Timer.periodic(Duration(milliseconds: _intervalMs), (_) => _takeSample());
+  }
+
+  void _stopRecording() {
+    _sampleTimer?.cancel();
+    _sampleTimer = null;
+    _stopwatch.stop();
+    setState(() => _isRecording = false);
+  }
+
+  void _takeSample() {
+    final n = _rows.length;
+    final t = _recordStart!.add(Duration(milliseconds: n * _intervalMs));
+    final connected = _isConnected;
+    final values = _columns
+        .map<double?>((c) => connected ? double.parse(_liveValue(c).toStringAsPrecision(6)) : null)
+        .toList();
+    setState(() {
+      _rows.add(LogRow(_fmtTime(t), n * _intervalMs / 1000.0, values));
+    });
+  }
+
+  void _clearRows() {
+    setState(() {
+      _rows.clear();
+      _stopwatch.reset();
+    });
+  }
+
+  String _p2(int v) => v.toString().padLeft(2, '0');
+
+  String _fmtTime(DateTime d) {
+    final base = '${d.year}-${_p2(d.month)}-${_p2(d.day)} ${_p2(d.hour)}:${_p2(d.minute)}:${_p2(d.second)}';
+    return _intervalMs % 1000 == 0 ? base : '$base.${d.millisecond.toString().padLeft(3, '0')}';
+  }
+
+  String _fmtDur(Duration d) {
+    final h = d.inHours;
+    final m = d.inMinutes.remainder(60);
+    final s = d.inSeconds.remainder(60);
+    return '${_p2(h)}:${_p2(m)}:${_p2(s)}';
+  }
+
+  // --------------------------------------------------------------- EXPORT
+  List<String> get _allHeaders => ['Timestamp', 'Elapsed (s)', ..._recordedHeaders];
+
+  String _csvField(String s) =>
+      (s.contains(',') || s.contains('"') || s.contains('\n')) ? '"${s.replaceAll('"', '""')}"' : s;
+
+  String _xmlEscape(String s) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+  String _colLetter(int index) {
+    var i = index + 1;
+    var s = '';
+    while (i > 0) {
+      final r = (i - 1) % 26;
+      s = String.fromCharCode(65 + r) + s;
+      i = (i - 1) ~/ 26;
+    }
+    return s;
+  }
+
+  Uint8List _buildCsv() {
+    final sb = StringBuffer()..writeln(_allHeaders.map(_csvField).join(','));
+    for (final r in _rows) {
+      final cells = <String>[
+        r.timestamp,
+        r.elapsed.toString(),
+        ...r.values.map((v) => v == null ? '' : v.toString()),
+      ];
+      sb.writeln(cells.map(_csvField).join(','));
+    }
+    return Uint8List.fromList(utf8.encode(sb.toString()));
+  }
+
+  Uint8List _buildXlsx() {
+    String sCell(String ref, String v, [int style = 0]) =>
+        '<c r="$ref" t="inlineStr" s="$style"><is><t>${_xmlEscape(v)}</t></is></c>';
+    String nCell(String ref, num v) => '<c r="$ref"><v>$v</v></c>';
+
+    final headers = _allHeaders;
+    final rows = StringBuffer('<row r="1">');
+    for (var i = 0; i < headers.length; i++) {
+      rows.write(sCell('${_colLetter(i)}1', headers[i], 1)); // style 1 = bold
+    }
+    rows.write('</row>');
+    for (var i = 0; i < _rows.length; i++) {
+      final r = _rows[i];
+      final n = i + 2;
+      rows.write('<row r="$n">');
+      rows.write(sCell('A$n', r.timestamp));
+      rows.write(nCell('B$n', r.elapsed));
+      for (var j = 0; j < r.values.length; j++) {
+        final v = r.values[j];
+        if (v != null) rows.write(nCell('${_colLetter(j + 2)}$n', v));
+      }
+      rows.write('</row>');
+    }
+
+    const xmlHead = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+    final sheetXml = '$xmlHead<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<cols><col min="1" max="1" width="24" customWidth="1"/>'
+        '<col min="2" max="${headers.length}" width="22" customWidth="1"/></cols>'
+        '<sheetData>$rows</sheetData></worksheet>';
+
+    const contentTypes = '$xmlHead<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        '</Types>';
+
+    const rootRels = '$xmlHead<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>';
+
+    const workbook = '$xmlHead<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Telemetry Log" sheetId="1" r:id="rId1"/></sheets></workbook>';
+
+    const workbookRels = '$xmlHead<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        '</Relationships>';
+
+    const styles = '$xmlHead<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+        '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill></fills>'
+        '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+        '</styleSheet>';
+
+    final archive = Archive();
+    void add(String name, String content) {
+      final b = utf8.encode(content);
+      archive.addFile(ArchiveFile(name, b.length, b));
+    }
+
+    add('[Content_Types].xml', contentTypes);
+    add('_rels/.rels', rootRels);
+    add('xl/workbook.xml', workbook);
+    add('xl/_rels/workbook.xml.rels', workbookRels);
+    add('xl/styles.xml', styles);
+    add('xl/worksheets/sheet1.xml', sheetXml);
+
+    final zipped = ZipEncoder().encode(archive);
+    return Uint8List.fromList(zipped);
+  }
+
+  Uint8List _buildOds() {
+    const mime = 'application/vnd.oasis.opendocument.spreadsheet';
+
+    String strCell(String v) =>
+        '<table:table-cell office:value-type="string"><text:p>${_xmlEscape(v)}</text:p></table:table-cell>';
+    String numCell(num v) =>
+        '<table:table-cell office:value-type="float" office:value="$v"><text:p>$v</text:p></table:table-cell>';
+
+    final rows = StringBuffer();
+    rows.write('<table:table-row>${_allHeaders.map(strCell).join()}</table:table-row>');
+    for (final r in _rows) {
+      rows.write('<table:table-row>${strCell(r.timestamp)}${numCell(r.elapsed)}');
+      for (final v in r.values) {
+        rows.write(v == null ? '<table:table-cell/>' : numCell(v));
+      }
+      rows.write('</table:table-row>');
+    }
+
+    final contentXml = '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-content '
+        'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+        'office:version="1.2">'
+        '<office:body><office:spreadsheet>'
+        '<table:table table:name="Telemetry Log">$rows</table:table>'
+        '</office:spreadsheet></office:body></office:document-content>';
+
+    final manifestXml = '<?xml version="1.0" encoding="UTF-8"?>'
+        '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" '
+        'manifest:version="1.2">'
+        '<manifest:file-entry manifest:full-path="/" manifest:media-type="$mime"/>'
+        '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+        '</manifest:manifest>';
+
+    final mimeBytes = utf8.encode(mime);
+    final contentBytes = utf8.encode(contentXml);
+    final manifestBytes = utf8.encode(manifestXml);
+
+    final archive = Archive();
+    archive.addFile(ArchiveFile('mimetype', mimeBytes.length, mimeBytes));
+    archive.addFile(ArchiveFile('content.xml', contentBytes.length, contentBytes));
+    archive.addFile(ArchiveFile('META-INF/manifest.xml', manifestBytes.length, manifestBytes));
+
+    final zipped = ZipEncoder().encode(archive);
+    return Uint8List.fromList(zipped);
+  }
+
+  Future<void> _export(String ext) async {
+    if (_rows.isEmpty) return;
+    try {
+      final Uint8List bytes = switch (ext) {
+        'xlsx' => _buildXlsx(),
+        'ods' => _buildOds(),
+        _ => _buildCsv(),
+      };
+
+      final resultUri = await FilePicker.saveFile(
+        dialogTitle: 'Export Telemetry Log (.$ext)',
+        fileName: 'pelton_run_${DateTime.now().millisecondsSinceEpoch}.$ext',
+        bytes: bytes,
+      );
+      if (resultUri == null) return; // dialog cancelled
+
+      // FilePicker saves bytes through Android's document provider.
+      // Do not try File(uri.path): content:// URIs are not filesystem paths.
+      final outputFile = resultUri.toString();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Saved ${_rows.length} rows to $outputFile'), backgroundColor: Colors.green),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Export failed: $e'), backgroundColor: Colors.redAccent),
+        );
+      }
+    }
+  }
+
+  // ========================================================================
+  //  UI
+  // ========================================================================
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: Text(_titles[_selectedPage]),
-        centerTitle: false,
-      ),
-
-      body: SafeArea(
-        child: IndexedStack(
-          index: _selectedPage,
-          children: [
-            _dashboardPage(),
-            _calibrationPage(),
-            _recordingPage(),
-            _connectionPage(),
-          ],
-        ),
-      ),
-
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _selectedPage,
-
-        onDestinationSelected: (index) {
-          setState(() {
-            _selectedPage = index;
-          });
+      body: SafeArea(child: LayoutBuilder(
+        builder: (context, constraints) {
+          final wide = constraints.maxWidth >= 1050;
+          return Column(
+            children: [
+              Expanded(
+                child: wide
+                    ? Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _sidebar(),
+                          Expanded(child: _pageArea()),
+                        ],
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _topSteps(),
+                          Expanded(child: _pageArea()),
+                        ],
+                      ),
+              ),
+              _bottomBar(),
+            ],
+          );
         },
+      )),
+    );
+  }
 
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.dashboard_outlined),
-            selectedIcon: Icon(Icons.dashboard),
-            label: 'Dashboard',
+  // Left blue panel (wide windows), like the wizard in your screenshot.
+  Widget _sidebar() {
+    return Container(
+      width: 210,
+      color: _sidebarColor,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SizedBox(height: 8),
+          const Text(
+            'Pelton Rig\nWizard',
+            style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.white),
           ),
+          const SizedBox(height: 24),
+          _stepTile(0, 'Connect', Icons.wifi),
+          _stepTile(1, 'Sensors & Record', Icons.sensors),
+        ],
+      ),
+    );
+  }
 
-          NavigationDestination(
-            icon: Icon(Icons.tune),
-            label: 'Calibration',
-          ),
+  // Compact step strip (narrow windows).
+  Widget _topSteps() {
+    return Container(
+      color: _sidebarColor,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      child: Row(
+        children: [
+          Expanded(child: _stepTile(0, 'Connect', Icons.wifi)),
+          Expanded(child: _stepTile(1, 'Sensors & Record', Icons.sensors)),
+        ],
+      ),
+    );
+  }
 
-          NavigationDestination(
-            icon: Icon(Icons.table_chart_outlined),
-            label: 'Recording',
-          ),
-
-          NavigationDestination(
-            icon: Icon(Icons.wifi),
-            label: 'Connection',
+  Widget _stepTile(int index, String label, IconData icon) {
+    final active = _page == index;
+    final done = _page > index;
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: active ? Colors.white.withValues(alpha: 0.18) : Colors.transparent,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        children: [
+          Icon(done ? Icons.check_circle : icon, size: 20, color: Colors.white),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '${index + 1}. $label',
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: Colors.white,
+                fontWeight: active ? FontWeight.bold : FontWeight.normal,
+              ),
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _dashboardPage() {
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        const Text(
-          'Pelton Turbine Monitoring',
-          style: TextStyle(
-            fontSize: 22,
-            fontWeight: FontWeight.bold,
+  Widget _pageArea() {
+    final title = _page == 0 ? 'Connect to the ESP32' : 'Sensors & recording';
+    final subtitle = _page == 0
+        ? 'Choose how to receive data. Next unlocks once data is arriving.'
+        : 'Source: $_sourceLabel. Pick the columns you want in the file, then record.';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.lightBlueAccent),
           ),
-        ),
-
-        const SizedBox(height: 16),
-
-        _sensorCard('Flow Rate', '--', 'L/min'),
-        _sensorCard('Flow Velocity', '--', 'm/s'),
-        _sensorCard('Shaft Speed', '--', 'RPM'),
-        _sensorCard('Load Cell 1', '--', 'N'),
-        _sensorCard('Load Cell 2', '--', 'N'),
-        _sensorCard('Torque', '--', 'Nm'),
-      ],
+          const SizedBox(height: 2),
+          Text(subtitle, style: const TextStyle(color: Colors.grey)),
+          const Divider(height: 24),
+          Expanded(
+            child: SingleChildScrollView(
+              child: _page == 0 ? _connectPage() : _sensorsPage(),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
-  Widget _sensorCard(
-    String title,
-    String value,
-    String unit,
-  ) {
+  Widget _bottomBar() {
+    return Container(
+      color: const Color(0xFF1A1A1A),
+      padding: const EdgeInsets.all(12),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.end,
+        children: [
+          OutlinedButton.icon(
+            onPressed: (_page > 0 && !_isRecording) ? () => setState(() => _page--) : null,
+            icon: const Icon(Icons.chevron_left),
+            label: const Text('Back'),
+          ),
+          const SizedBox(width: 12),
+          ElevatedButton(
+            onPressed: (_page == 0 && _isConnected) ? () => setState(() => _page = 1) : null,
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [Text('Next'), Icon(Icons.chevron_right)],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------ PAGE 1
+  Widget _connectPage() {
+    final wifi = _source == DataSource.wifi;
+    final connected = _isConnected && wifi;
+    final age = _lastPacket == null ? null : DateTime.now().difference(_lastPacket!);
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      const Text('Data source', style: TextStyle(fontWeight: FontWeight.bold)),
+      const SizedBox(height: 10),
+      SegmentedButton<DataSource>(
+        segments: const [
+          ButtonSegment(value: DataSource.wifi, icon: Icon(Icons.wifi), label: Text('Wi-Fi')),
+          ButtonSegment(value: DataSource.usb, icon: Icon(Icons.usb), label: Text('USB')),
+        ],
+        selected: {_source},
+        onSelectionChanged: _isRecording ? null : (selection) => _setSource(selection.first),
+      ),
+      const SizedBox(height: 12),
+      Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(connected ? 'ESP32 connected' : wifi ? 'Waiting for ESP32 data' : 'USB-C OTG',
+            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+          const SizedBox(height: 8),
+          Text(wifi ? 'Connect your phone to the Group09 hotspot. Listening on UDP port 5001.'
+            : 'CH340 USB-C OTG support is not implemented yet. Select Wi-Fi to receive measurements.'),
+          if (age != null && wifi) Text('Last packet: ${(age.inMilliseconds / 1000).toStringAsFixed(1)} s ago'),
+          if (_bindError != null && wifi) Text('Network error: $_bindError', style: const TextStyle(color: Colors.redAccent)),
+          const SizedBox(height: 8),
+          if (wifi) OutlinedButton.icon(onPressed: _bindSocket,
+            icon: const Icon(Icons.refresh), label: const Text('Retry connection')),
+        ],
+      ))),
+    ]);
+  }
+
+  // ------------------------------------------------------------ PAGE 2
+  Widget _sensorsPage() {
+    final left = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _sensorSection(kFlowSensor),
+        _sensorSection(kRpmSensor),
+        _loadCellsSection(),
+        _sensorSection(kTorqueSensor),
+        _torqueCalibration(),
+        const SizedBox(height: 4),
+        _recordBar(),
+        const SizedBox(height: 12),
+      ],
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth >= 1050) {
+          // Wide window: preview on the side.
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(flex: 11, child: left),
+              const SizedBox(width: 16),
+              Expanded(flex: 9, child: _previewPanel(height: 640)),
+            ],
+          );
+        }
+        // Narrow window: preview below.
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [left, _previewPanel(height: constraints.maxWidth < 520 ? 340 : 420)],
+        );
+      },
+    );
+  }
+
+  Widget _previewPanel({required double height}) {
+    final active = _previewMode == PreviewMode.active;
+    final freq = _intervals[_intervalMs] ?? '$_intervalMs ms';
+    final rows = active ? _rows : _previewRows;
+    final headers = active
+        ? (_recordedHeaders.isNotEmpty ? _recordedHeaders : _columns.map((c) => c.header).toList())
+        : _previewCols.map((c) => c.header).toList();
+
+    String desc;
+    Color descColor = Colors.grey;
+    if (active) {
+      if (_isRecording) {
+        desc = 'RECORDING: these rows are saved by Export As. New row every $freq.';
+        descColor = Colors.redAccent;
+      } else {
+        desc = 'Recorded rows (${_rows.length}), saved by Export As. Sampled every $freq.';
+      }
+    } else {
+      desc = 'Live rolling log (last $_previewMax rows), new row every $freq. Not saved.';
+    }
+
+    String? emptyMsg;
+    if (active && _rows.isEmpty) {
+      emptyMsg = 'Press Record to start logging here.';
+    } else if (!active && _columns.isEmpty) {
+      emptyMsg = 'Add at least one column to start the live preview.';
+    } else if (!active && _previewRows.isEmpty) {
+      emptyMsg = 'Waiting for ESP32 data...';
+    }
+
+    return SizedBox(
+      height: height,
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.table_chart, color: Colors.blueAccent),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text('Table preview', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                  ),
+                  if (!active)
+                    TextButton(
+                      onPressed: _previewRows.isEmpty ? null : () => setState(_resetPreview),
+                      child: const Text('Clear'),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              SegmentedButton<PreviewMode>(
+                segments: const [
+                  ButtonSegment(value: PreviewMode.passive, icon: Icon(Icons.visibility), label: Text('Passive')),
+                  ButtonSegment(value: PreviewMode.active, icon: Icon(Icons.fiber_manual_record), label: Text('Active')),
+                ],
+                selected: {_previewMode},
+                onSelectionChanged: (sel) => setState(() => _previewMode = sel.first),
+              ),
+              const SizedBox(height: 6),
+              Text(desc, style: TextStyle(fontSize: 12, color: descColor)),
+              const Divider(height: 16),
+              Expanded(
+                child: emptyMsg != null
+                    ? Center(child: Text(emptyMsg, style: const TextStyle(color: Colors.grey)))
+                    : _previewTable(headers, rows),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Newest row on top, so you never have to scroll to see the latest values.
+  Widget _previewTable(List<String> headers, List<LogRow> rows) {
+    const double wTime = 100, wElapsed = 80, wVal = 120;
+    const headStyle = TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.lightBlueAccent);
+    const bodyStyle = TextStyle(fontSize: 12, fontFeatures: [FontFeature.tabularFigures()]);
+
+    Widget cell(String t, double w, {TextStyle style = bodyStyle, TextAlign align = TextAlign.right}) {
+      return SizedBox(
+        width: w,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+          child: Text(t, textAlign: align, maxLines: 1, overflow: TextOverflow.ellipsis, style: style),
+        ),
+      );
+    }
+
+    final natural = wTime + wElapsed + headers.length * wVal;
+    final count = rows.length > 300 ? 300 : rows.length; // show the latest 300
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = natural > constraints.maxWidth ? natural : constraints.maxWidth;
+        return Scrollbar(
+          controller: _tableHorizontalController,
+          thumbVisibility: true,
+          trackVisibility: true,
+          interactive: true,
+          scrollbarOrientation: ScrollbarOrientation.bottom,
+          thickness: 9,
+          radius: const Radius.circular(5),
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 14),
+            child: SingleChildScrollView(
+              controller: _tableHorizontalController,
+              scrollDirection: Axis.horizontal,
+              child: SizedBox(
+                width: width,
+                child: Column(
+                  children: [
+                    Row(
+                      children: [
+                        cell('Time', wTime, style: headStyle, align: TextAlign.left),
+                        cell('Elapsed (s)', wElapsed, style: headStyle),
+                        for (final h in headers) cell(h, wVal, style: headStyle),
+                      ],
+                    ),
+                    const Divider(height: 1),
+                    Expanded(
+                      child: ListView.builder(
+                        itemCount: count,
+                        itemBuilder: (context, i) {
+                          final r = rows[rows.length - 1 - i];
+                          final time = r.timestamp.length > 11 ? r.timestamp.substring(11) : r.timestamp;
+                          final el = r.elapsed == r.elapsed.roundToDouble()
+                              ? r.elapsed.toStringAsFixed(0)
+                              : r.elapsed.toStringAsFixed(2);
+                          return Container(
+                            color: i.isEven ? Colors.white.withValues(alpha: 0.04) : null,
+                            child: Row(
+                              children: [
+                                cell(time, wTime, align: TextAlign.left),
+                                cell(el, wElapsed),
+                                for (final v in r.values) cell(_fmtNum(v), wVal),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _loadCellsSection() => Card(
+    margin: const EdgeInsets.only(bottom: 12),
+    child: Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.scale, color: Colors.blueAccent),
+              SizedBox(width: 12),
+              Text('Load Cells', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            ],
+          ),
+          const Text('Individual HX711 force readings', style: TextStyle(color: Colors.grey, fontSize: 12)),
+          for (final cell in [kLoadCell1, kLoadCell2]) ...[
+            const SizedBox(height: 14),
+            Text(cell.title, style: const TextStyle(fontWeight: FontWeight.w600)),
+            for (final c in _columns.where((c) => c.sensor.id == cell.id).toList()) _columnRow(c),
+            TextButton.icon(
+              onPressed: _isRecording ? null : () => _addColumn(cell),
+              icon: const Icon(Icons.add),
+              label: Text('Add ${cell.title} Column'),
+            ),
+          ],
+        ],
+      ),
+    ),
+  );
+
+  Widget _sensorSection(SensorDef s) {
+    final cols = _columns.where((c) => c.sensor.id == s.id).toList();
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
-
       child: Padding(
-        padding: const EdgeInsets.all(20),
-
+        padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              title,
-              style: const TextStyle(
-                color: Colors.grey,
-                fontSize: 14,
-              ),
+            Row(
+              children: [
+                Icon(s.icon, color: Colors.blueAccent, size: 28),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(s.title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                      Text(s.subtitle, style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                    ],
+                  ),
+                ),
+              ],
             ),
-
+            if (s.note != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(s.note!, style: const TextStyle(fontSize: 12, color: Colors.orangeAccent)),
+              ),
             const SizedBox(height: 8),
-
-            Text(
-              '$value $unit',
-              style: const TextStyle(
-                fontSize: 28,
-                fontWeight: FontWeight.bold,
-                color: Colors.greenAccent,
+            if (cols.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 4),
+                child: Text('No columns yet.', style: TextStyle(color: Colors.grey)),
+              ),
+            for (final c in cols) _columnRow(c),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: _isRecording ? null : () => _addColumn(s),
+                icon: const Icon(Icons.add),
+                label: const Text('Add Column'),
               ),
             ),
           ],
@@ -193,21 +1135,189 @@ String _reading(String key) {
     );
   }
 
-  Widget _calibrationPage() {
-    return const Center(
-      child: Text('Torque Calibration'),
+  Widget _columnRow(LogColumn c) {
+    final units = c.sensor.units;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Wrap(
+        spacing: 12,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          SizedBox(
+            width: 240,
+            child: TextField(
+              controller: c.name,
+              enabled: !_isRecording,
+              decoration: InputDecoration(
+                isDense: true,
+                border: const OutlineInputBorder(),
+                labelText: 'Column name',
+                hintText: c.unit.qName,
+              ),
+            ),
+          ),
+          SizedBox(
+            width: 200,
+            child: DropdownButton<UnitDef>(
+              isExpanded: true,
+              value: c.unit,
+              items: units
+                  .map((u) => DropdownMenuItem<UnitDef>(
+                        value: u,
+                        child: Text('${u.label}  (${u.qName.toLowerCase()})'),
+                      ))
+                  .toList(),
+              selectedItemBuilder: (_) => units
+                  .map((u) => Align(alignment: Alignment.centerLeft, child: Text(u.label)))
+                  .toList(),
+              onChanged: _isRecording
+                  ? null
+                  : (u) {
+                      if (u != null) {
+                        setState(() {
+                          c.unit = u;
+                          _resetPreview();
+                        });
+                      }
+                    },
+            ),
+          ),
+          SizedBox(
+            width: 120,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Text(
+                _fmtLive(c),
+                style: const TextStyle(color: Colors.greenAccent, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Remove column',
+            icon: const Icon(Icons.close),
+            onPressed: _isRecording ? null : () => _removeColumn(c),
+          ),
+        ],
+      ),
     );
   }
 
-  Widget _recordingPage() {
-    return const Center(
-      child: Text('Data Recording'),
-    );
-  }
+  Widget _recordBar() {
+    final canExport = !_isRecording && _rows.isNotEmpty;
+    // Needs at least one column (from ANY sensor) and data seen at least once.
+    // A short dropout no longer greys the button out.
+    final canRecord = _isRecording || (_lastPacket != null && _columns.isNotEmpty);
 
-  Widget _connectionPage() {
-    return const Center(
-      child: Text('ESP32 Wi-Fi Connection'),
+    String hint;
+    Color hintColor = Colors.grey;
+    if (_isRecording && !_isConnected) {
+      hint = 'No data from the ESP32 right now: rows are recorded blank until it returns.';
+      hintColor = Colors.orangeAccent;
+    } else if (!_isRecording && _columns.isEmpty) {
+      hint = 'Add at least one column (any sensor) to enable recording.';
+    } else if (!_isRecording && _lastPacket == null) {
+      hint = 'No ESP32 data yet. Go back and check the connection.';
+      hintColor = Colors.orangeAccent;
+    } else if (!_isRecording && !_isConnected) {
+      hint = 'The ESP32 stopped sending. You can still record; rows stay blank until data returns.';
+      hintColor = Colors.orangeAccent;
+    } else {
+      hint = '${_rows.length} rows recorded';
+    }
+
+    return Card(
+      color: const Color(0xFF161616),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 12,
+              runSpacing: 10,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Text('Sample every'),
+                DropdownButton<int>(
+                  value: _intervalMs,
+                  items: _intervals.entries
+                      .map((e) => DropdownMenuItem<int>(value: e.key, child: Text(e.value)))
+                      .toList(),
+                  onChanged: _isRecording
+                      ? null
+                      : (v) {
+                          if (v != null) {
+                            setState(() {
+                              _intervalMs = v;
+                              _resetPreview();
+                            });
+                            _restartPreviewTimer();
+                          }
+                        },
+                ),
+                ElevatedButton.icon(
+                  onPressed: canRecord ? _toggleRecording : null,
+                  icon: Icon(_isRecording ? Icons.stop : Icons.fiber_manual_record, color: Colors.redAccent),
+                  label: Text(_isRecording ? 'Stop Record' : 'Record'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _isRecording ? Colors.red.withValues(alpha: 0.2) : null,
+                  ),
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.timer, color: _isRecording ? Colors.redAccent : Colors.grey),
+                    const SizedBox(width: 6),
+                    Text(
+                      _fmtDur(_stopwatch.elapsed),
+                      style: const TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.bold,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+                PopupMenuButton<String>(
+                  enabled: canExport,
+                  tooltip: 'Choose export format',
+                  onSelected: _export,
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: 'xlsx', child: Text('Excel Workbook (.xlsx)')),
+                    PopupMenuItem(value: 'ods', child: Text('LibreOffice Spreadsheet (.ods)')),
+                    PopupMenuItem(value: 'csv', child: Text('CSV (.csv)')),
+                  ],
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: canExport ? Colors.blueGrey.shade700 : Colors.grey.shade800,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.save_as, color: canExport ? Colors.white : Colors.grey),
+                        const SizedBox(width: 8),
+                        Text('Export As...', style: TextStyle(color: canExport ? Colors.white : Colors.grey)),
+                        Icon(Icons.arrow_drop_down, color: canExport ? Colors.white : Colors.grey),
+                      ],
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: (_rows.isNotEmpty && !_isRecording) ? _clearRows : null,
+                  icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
+                  label: const Text('Clear', style: TextStyle(color: Colors.redAccent)),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(hint, style: TextStyle(color: hintColor)),
+          ],
+        ),
+      ),
     );
   }
 }

@@ -1,0 +1,60 @@
+flizo86@flizo86 ~/D/g/P/pelton_turbine_flutter (main)> flutter build apk --debug
+Resolving dependencies...
+Downloading packages...
+  android_file_picker 2.4.0 (2.4.1 available)
+  cross_file 0.3.5+5 (0.4.1 available)
+  cupertino_icons 1.0.9 (2.0.0 available)
+  file_picker 13.6.1 (13.6.3 available)
+  file_picker_darwin 2.7.0 (2.7.1 available)
+  file_picker_web 4.3.0 (4.4.0 available)
+  material_color_utilities 0.13.0 (0.13.1 available)
+  material_ui 1.13.0 (1.14.0 available)
+  test_api 0.7.14 (0.7.16 available)
+  vector_math 2.4.3 (2.4.4 available)
+Got dependencies!
+10 packages have newer versions incompatible with dependency constraints.
+Try `flutter pub outdated` for more information.
+Running Gradle task 'assembleDebug'...
+WARNING: The SDK Manager CLI tool (sdkmanager) is deprecated. Android CLI will be used instead.
+The 'android' binary can also be found in the cmdline-tools directory, and 'android sdk' is the replacement for 'sdkmanager'.
+To learn more about the Android CLI and how to use it, see the documentation (https://d.android.com/tools/agents/android-cli)
+
+Tip: For the best experience using Android CLI with agents, we strongly recommend running android init to install the necessary skills and resources.
+
+https://dl.google.com/android/repository/android-ndk-r28c-linux.zip [###########] 100% ( 688.8 MB/ 688.8 MB) ETA: -----
+Unzipping ndk/28.2.13676358... [################################################] 100% (   2.1 GB/   2.1 GB) ETA: -----
+
+FAILURE: Build completed with 2 failures.
+
+1: Task failed with an exception.
+-----------
+* Where:
+Build file '/home/flizo86/.pub-cache/hosted/pub.dev/flutter_libserialport-0.6.0/android/build.gradle' line: 8
+
+* What went wrong:
+A problem occurred evaluating project ':flutter_libserialport'.
+> Could not find method jcenter() for arguments [] on repository container of type org.gradle.api.internal.artifacts.dsl.DefaultRepositoryHandler.
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
+> Run with --scan to get full insights from a Build Scan (powered by Develocity).
+> Get more help at https://help.gradle.org.
+==============================================================================
+
+2: Task failed with an exception.
+-----------
+* What went wrong:
+A problem occurred configuring project ':flutter_libserialport'.
+> The Android plugin must be applied before accessing the Android extension.
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
+> Run with --scan to get full insights from a Build Scan (powered by Develocity).
+> Get more help at https://help.gradle.org.
+==============================================================================
+
+BUILD FAILED in 8m 6s
+Running Gradle task 'assembleDebug'...                            487.3s
+Gradle task assembleDebug failed with exit code 1
