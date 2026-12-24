@@ -41,6 +41,9 @@ dependencies:
   archive: ^4.7.1
   flutter_libserialport:
     path: packages/flutter_libserialport
+
+  easybis_usb_serial: ^0.6.0
+
 dev_dependencies:
   flutter_test:
     sdk: flutter

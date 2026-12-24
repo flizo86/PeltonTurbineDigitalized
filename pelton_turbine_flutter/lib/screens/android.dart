@@ -9,6 +9,7 @@ import 'package:archive/archive.dart';
 import '../models/sensor_models.dart';
 
 import '../services/esp32_service.dart';
+import '../services/android_usb_service.dart';
 
 // Status colors that stay readable on both a light and a dark background.
 extension ThemeColors on BuildContext {
@@ -96,6 +97,9 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
   // --- live data / connection ---
   DataSource _source = DataSource.wifi;
   final Esp32Service _esp32 = Esp32Service();
+  final AndroidUsbService _usb = AndroidUsbService();
+  String? _usbError;
+  bool _usbBusy = false;
   String? _bindError;
 
   // USB (serial) state
@@ -121,7 +125,7 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
     });
     try {
       if (_source == DataSource.usb) {
-        throw StateError('Android USB-C OTG support is not connected yet');
+        await _usb.writeLine(command);
       } else {
         _esp32.sendCommand(command);
       }
@@ -237,7 +241,7 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
   DateTime _previewStart = DateTime.now();
 
   bool get _isConnected =>
-      _source == DataSource.wifi && _lastPacket != null && DateTime.now().difference(_lastPacket!) < _staleAfter;
+      (_source == DataSource.wifi || _usb.isOpen) && _lastPacket != null && DateTime.now().difference(_lastPacket!) < _staleAfter;
 
   @override
   void initState() {
@@ -261,6 +265,7 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
     _uiTimer?.cancel();
     _previewTimer?.cancel();
     _sampleTimer?.cancel();
+    unawaited(_usb.disconnect());
     unawaited(_esp32.disconnect());  // dispose() cannot be async
     for (final c in _columns) {
       c.name.dispose();
@@ -343,16 +348,51 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
     });
   }
 
+  void _handleUsbLine(String line) {
+    if (!mounted || _source != DataSource.usb) return;
+    if (line.startsWith('[TORQUE]') && _calibrationBusy) {
+      if (line.contains('zero set:') || line.contains('calibrated:') ||
+          line.contains('failed') || line.contains('did not change')) {
+        _calibrationTimeout?.cancel();
+        setState(() { _calibrationBusy = false; _calibrationStatus = line; });
+      }
+    }
+    if (line.startsWith('{') && line.endsWith('}')) _parseSensorJson(line);
+  }
+
+  Future<void> _connectUsb() async {
+    if (_usbBusy) return;
+    setState(() { _usbBusy = true; _usbError = null; });
+    try {
+      await _usb.connect(onLine: _handleUsbLine, onDisconnected: () {
+        if (mounted && _source == DataSource.usb) {
+          setState(() { _lastPacket = null; _usbError = 'USB disconnected'; });
+        }
+      });
+    } catch (e) {
+      if (mounted) setState(() => _usbError = '$e');
+    } finally {
+      if (mounted) setState(() => _usbBusy = false);
+    }
+  }
+
+  Future<void> _disconnectUsb() async {
+    await _usb.disconnect();
+    if (mounted) setState(() => _lastPacket = null);
+  }
+
   // ------------------------------------------------------------ SOURCE / USB
   String get _sourceLabel => _source == DataSource.wifi ? 'Wi-Fi (UDP)' : 'USB-C OTG';
   Future<void> _setSource(DataSource next) async {
     if (next == _source || _isRecording) return;
     await _esp32.disconnect();
+    await _usb.disconnect();
     if (!mounted) return;
     setState(() {
       _source = next;
       _lastPacket = null;
       _bindError = null;
+      _usbError = null;
       _live.clear();
     });
     if (next == DataSource.wifi) await _bindSocket();
@@ -846,7 +886,7 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
   // ------------------------------------------------------------ PAGE 1
   Widget _connectPage() {
     final wifi = _source == DataSource.wifi;
-    final connected = _isConnected && wifi;
+    final connected = _isConnected;
     final age = _lastPacket == null ? null : DateTime.now().difference(_lastPacket!);
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       const Text('Data source', style: TextStyle(fontWeight: FontWeight.bold)),
@@ -866,9 +906,16 @@ class _AndroidDashboardState extends State<AndroidDashboard> {
             style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
           const SizedBox(height: 8),
           Text(wifi ? 'Connect your phone to the Group09 hotspot. Listening on UDP port 5001.'
-            : 'CH340 USB-C OTG support is not implemented yet. Select Wi-Fi to receive measurements.'),
-          if (age != null && wifi) Text('Last packet: ${(age.inMilliseconds / 1000).toStringAsFixed(1)} s ago'),
+            : 'Connect your ESP32-WROOM CH340 using a USB-C OTG data cable (115200 baud). Approve Android USB access when prompted.'),
+          if (age != null) Text('Last packet: ${(age.inMilliseconds / 1000).toStringAsFixed(1)} s ago'),
           if (_bindError != null && wifi) Text('Network error: $_bindError', style: const TextStyle(color: Colors.redAccent)),
+          if (!wifi && _usbError != null) Text('USB error: $_usbError', style: const TextStyle(color: Colors.redAccent)),
+          if (!wifi) Wrap(spacing: 8, children: [
+            ElevatedButton.icon(onPressed: _usbBusy || _usb.isOpen ? null : _connectUsb,
+              icon: const Icon(Icons.usb), label: const Text('Connect USB')),
+            OutlinedButton(onPressed: _usbBusy || !_usb.isOpen ? null : _disconnectUsb,
+              child: const Text('Disconnect')),
+          ]),
           const SizedBox(height: 8),
           if (wifi) OutlinedButton.icon(onPressed: _bindSocket,
             icon: const Icon(Icons.refresh), label: const Text('Retry connection')),
