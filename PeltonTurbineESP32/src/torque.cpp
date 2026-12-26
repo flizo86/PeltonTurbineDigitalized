@@ -20,11 +20,16 @@ struct Cell {
     unsigned long lastWarnMs;
     bool filteredValid;
     float forceN;              // smoothed force
+    long lastRaw;
+    bool everRead;
 };
 
+static unsigned commandSeq = 0;
+static int commandResult = TORQUE_RES_NONE;
+
 static Cell cells[2] = {
-    {CELL1_DT_PIN, CELL1_SCK_PIN, "off1", "cpn1", 0, 0.0f, 0, 0, 0, 0, false, 0.0f},
-    {CELL2_DT_PIN, CELL2_SCK_PIN, "off2", "cpn2", 0, 0.0f, 0, 0, 0, 0, false, 0.0f},
+    {CELL1_DT_PIN, CELL1_SCK_PIN, "off1", "cpn1", 0, 0.0f, 0, 0, 0, 0, false, 0.0f, 0, false},
+    {CELL2_DT_PIN, CELL2_SCK_PIN, "off2", "cpn2", 0, 0.0f, 0, 0, 0, 0, false, 0.0f, 0, false},
 };
 
 // Reads one sample from a cell if it has one ready. Does not wait.
@@ -51,6 +56,8 @@ static bool readRaw(Cell& c, long* out) {
 
     if (value & 0x800000UL) value |= 0xFF000000UL;   // 24-bit two's complement
     *out = (long)(int32_t)value;
+    c.lastRaw = *out;
+    c.everRead = true;
     return true;
 }
 
@@ -168,6 +175,7 @@ static bool tareCell(int i) {
     double avg;
     if (!averageRaw(c, 10, 3000, &avg)) {
         Serial.printf("[TORQUE] tare cell %d failed: no data from HX711 #%d\n", i + 1, i + 1);
+        commandResult = TORQUE_RES_NO_DATA;
         return false;
     }
     c.offset = (long)llround(avg);
@@ -181,17 +189,20 @@ static bool calibrateCell(int i, float grams) {
     Cell& c = cells[i];
     if (grams <= 0.0f) {
         Serial.printf("[TORQUE] usage: c%d <grams>, for example c%d 500\n", i + 1, i + 1);
+        commandResult = TORQUE_RES_BAD_WEIGHT;
         return false;
     }
     double avg;
     if (!averageRaw(c, 10, 3000, &avg)) {
         Serial.printf("[TORQUE] calibration failed: no data from HX711 #%d\n", i + 1);
+        commandResult = TORQUE_RES_NO_DATA;
         return false;
     }
     double delta = avg - (double)c.offset;
     if (fabs(delta) < 100.0) {
         Serial.printf("[TORQUE] cell %d reading did not change: send t with no load first, then hang the weight and send c%d <grams>\n",
                       i + 1, i + 1);
+        commandResult = TORQUE_RES_NO_CHANGE;
         return false;
     }
     double newtons = (double)grams / 1000.0 * 9.80665;
@@ -215,60 +226,40 @@ static void printRaw() {
 }
 
 
-bool torqueExecuteCommand(String command, String& message) {
-    command.trim(); command.toLowerCase();
-    if (command == "t" || command == "t1" || command == "t2") {
-        bool ok = true;
-        if (command != "t2") ok = tareCell(0) && ok;
-        if (command != "t1") ok = tareCell(1) && ok;
-        message = ok ? "Zero completed" : "Zero failed: check HX711 connection";
-        return ok;
-    }
-    if (command.startsWith("c1 ") || command.startsWith("c2 ")) {
-        String weight = command.substring(3); weight.trim();
-        float grams = weight.toFloat();
-        if (grams <= 0 || !isfinite(grams)) {
-            message = "Enter a positive calibration weight in grams"; return false;
-        }
-        int cell = command[1] - '1';
-        bool ok = calibrateCell(cell, grams);
-        message = ok ? "Cell " + String(cell + 1) + " calibrated" :
-                       "Calibration failed: check zero, weight and HX711";
-        return ok;
-    }
-    message = "Unknown calibration command";
-    return false;
-}
-static void runCommand(char* cmd) {
-    for (char* p = cmd; *p; p++) {
-        if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);   // lower case
-    }
-    if (cmd[0] == 't') {
-        if (cmd[1] == '1') tareCell(0);
-        else if (cmd[1] == '2') tareCell(1);
-        else { tareCell(0); tareCell(1); }
-    } else if (cmd[0] == 'c' && (cmd[1] == '1' || cmd[1] == '2') && cmd[2] == ' ') {
-        calibrateCell(cmd[1] - '1', (float)atof(cmd + 3));
-    } else if (cmd[0] == 'p') {
+bool torqueRunCommand(const char* cmd) {
+    if (strcmp(cmd, "p") == 0) {
         printRaw();
-    } else {
-        Serial.println("[TORQUE] commands: t (zero both), t1 / t2, c1 <grams> / c2 <grams> (with a space), p");
+        return true;
     }
+    bool ok;
+    if (strcmp(cmd, "t") == 0) {
+        commandResult = TORQUE_RES_OK;
+        ok = tareCell(0);
+        ok = tareCell(1) && ok;
+    } else if (strcmp(cmd, "t1") == 0 || strcmp(cmd, "t2") == 0) {
+        ok = tareCell(cmd[1] - '1');
+    } else if (strncmp(cmd, "c1 ", 3) == 0 || strncmp(cmd, "c2 ", 3) == 0) {
+        ok = calibrateCell(cmd[1] - '1', (float)atof(cmd + 3));
+    } else {
+        return false;
+    }
+    if (ok) commandResult = TORQUE_RES_OK;   // failures already set their code
+    commandSeq++;
+    return true;
 }
 
-void torqueHandleSerial() {
-    static char buf[24];
-    static size_t len = 0;
-    while (Serial.available()) {
-        char ch = (char)Serial.read();
-        if (ch == '\n' || ch == '\r') {
-            if (len > 0) {
-                buf[len] = 0;
-                len = 0;
-                runCommand(buf);
-            }
-        } else if (len < sizeof(buf) - 1) {
-            buf[len++] = ch;
-        }
-    }
+unsigned torqueCommandSeq() { return commandSeq; }
+int torqueCommandResult() { return commandResult; }
+
+long torqueCellRaw(int cell) {
+    return (cell < 0 || cell > 1) ? 0 : cells[cell].lastRaw;
+}
+
+bool torqueCellAlive(int cell) {
+    if (cell < 0 || cell > 1) return false;
+    return cells[cell].everRead && (millis() - cells[cell].lastSampleMs) <= 2000;
+}
+
+bool torqueCellCalibrated(int cell) {
+    return cell >= 0 && cell <= 1 && cells[cell].cpn != 0.0f;
 }

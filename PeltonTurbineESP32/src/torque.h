@@ -28,19 +28,31 @@ void setupTorque();
 // Call every loop. Reads each HX711 whenever it has a new sample ready.
 void torquePoll();
 
-// Call every loop. Listens for commands typed in the serial monitor:
-//   t           zero both cells (no load on them)
-//   t1 / t2     zero one cell
-//   c1 500      calibrate cell 1 with a known 500 g hanging on it
-//   c2 500      calibrate cell 2 the same way (note the SPACE after c1 / c2)
-//   p           print the raw readings of both cells
-void torqueHandleSerial();
-
 // Torque in Nm, from the samples since the last call. 0 if a cell is not
 // calibrated or not responding.
 float readTorqueNm();
 
 // Last smoothed force of cell 1 or 2, in newtons (call after readTorqueNm()).
 float readForceN(int cell);
-// Execute a calibration command from USB or Wi-Fi; returns a user-facing result.
-bool torqueExecuteCommand(String command, String& message);
+
+// ---- Commands (from USB or Wi-Fi) ----
+//   t / t1 / t2            zero both cells / one cell (no load on them)
+//   c1 500 / c2 500        calibrate with a known 500 g (note the SPACE)
+//   p                      print the raw readings of both cells
+// Returns false if the text is not a torque command.
+bool torqueRunCommand(const char* cmd);
+
+// Result of the last zero / calibrate command.
+constexpr int TORQUE_RES_NONE = 0;
+constexpr int TORQUE_RES_OK = 1;
+constexpr int TORQUE_RES_NO_DATA = 2;
+constexpr int TORQUE_RES_NO_CHANGE = 3;
+constexpr int TORQUE_RES_BAD_WEIGHT = 4;
+
+unsigned torqueCommandSeq();      // goes up by 1 after each zero / calibrate
+int torqueCommandResult();
+
+// Cell status, cell = 0 or 1
+long torqueCellRaw(int cell);          // latest raw HX711 reading
+bool torqueCellAlive(int cell);        // sample received in the last 2 s
+bool torqueCellCalibrated(int cell);
